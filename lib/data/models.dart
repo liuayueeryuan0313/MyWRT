@@ -2818,45 +2818,97 @@ class FirewallState {
   final List<String> availableNetworks;
 }
 
+enum AutorebootSchema {
+  schedule,
+  login;
+
+  String get sectionType => this == schedule ? 'schedule' : 'login';
+  String get enableOption => this == schedule ? 'enabled' : 'enable';
+  String get everyDayWeek => this == schedule ? '*' : '7';
+}
+
 class AutorebootRule {
   const AutorebootRule({
     required this.section,
     this.enabled = true,
-    this.week = 0,
+    this.week = '*',
     this.hour = 4,
     this.minute = 0,
+    this.month = '*',
+    this.day = '*',
+    this.sectionType = 'schedule',
   });
 
   final String section;
   final bool enabled;
-  final int week; // 0 = 每天, 1..7 = 周一..周日
+
+  /// Canonical cron weekday: `'*'` = 每天, `'1'..'6'` = 周一..周六, `'0'` = 周日,
+  /// or a custom cron expression preserved from UCI (e.g. `'1,4'`, `'1-5'`).
+  final String week;
   final int hour;
   final int minute;
+  final String month;
+  final String day;
+  final String sectionType;
 
-  String get weekLabel {
-    const labels = [
-      '每天',
-      '周一',
-      '周二',
-      '周三',
-      '周四',
-      '周五',
-      '周六',
-      '周日',
-    ];
-    if (week < 0 || week >= labels.length) return '每天';
-    return labels[week];
+  static String normalizeWeek(
+    dynamic raw, {
+    required AutorebootSchema schema,
+  }) {
+    final s = raw?.toString().trim() ?? '';
+    if (s.isEmpty || s == '*') return '*';
+    if (s == '7') {
+      return schema == AutorebootSchema.login ? '*' : '0';
+    }
+    return s;
   }
+
+  String uciWeekValue(AutorebootSchema schema) {
+    final w = week.trim();
+    if (w.isEmpty || w == '*') {
+      return schema.everyDayWeek;
+    }
+    if (schema == AutorebootSchema.schedule && w == '7') {
+      return '0';
+    }
+    return w;
+  }
+
+  String get weekLabel => switch (week.trim()) {
+    '' || '*' => '每天',
+    '1' => '周一',
+    '2' => '周二',
+    '3' => '周三',
+    '4' => '周四',
+    '5' => '周五',
+    '6' => '周六',
+    '0' || '7' => '周日',
+    final custom => '周 $custom',
+  };
 
   String get timeText =>
       '${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}';
 
+  String get dateConstraintText {
+    final m = month.trim();
+    final d = day.trim();
+    final hasM = m.isNotEmpty && m != '*';
+    final hasD = d.isNotEmpty && d != '*';
+    if (!hasM && !hasD) return '';
+    if (hasM && hasD) return '$m月$d日';
+    if (hasM) return '仅$m月';
+    return '每月$d日';
+  }
+
   AutorebootRule copyWith({
     String? section,
     bool? enabled,
-    int? week,
+    String? week,
     int? hour,
     int? minute,
+    String? month,
+    String? day,
+    String? sectionType,
   }) {
     return AutorebootRule(
       section: section ?? this.section,
@@ -2864,6 +2916,9 @@ class AutorebootRule {
       week: week ?? this.week,
       hour: hour ?? this.hour,
       minute: minute ?? this.minute,
+      month: month ?? this.month,
+      day: day ?? this.day,
+      sectionType: sectionType ?? this.sectionType,
     );
   }
 }
@@ -2871,12 +2926,14 @@ class AutorebootRule {
 class ScheduledRebootState {
   const ScheduledRebootState({
     this.hasAutoreboot = false,
+    this.schema = AutorebootSchema.schedule,
     this.rules = const [],
     this.crontabText = '',
     this.cronRunning = false,
   });
 
   final bool hasAutoreboot;
+  final AutorebootSchema schema;
   final List<AutorebootRule> rules;
   final String crontabText;
   final bool cronRunning;

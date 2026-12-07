@@ -1078,15 +1078,18 @@ class _ScheduledRebootPageState extends State<ScheduledRebootPage> {
   Future<void> _editAutorebootRule([AutorebootRule? init]) async {
     final result = await ui.showFloatingDialog<AutorebootRule>(
       context: context,
-      child: _AutorebootEditorDialog(initial: init),
+      child: _AutorebootEditorDialog(initial: init, schema: _state.schema),
     );
     if (result != null && mounted) {
       setState(() => _busy = true);
       try {
-        await widget.store.client.saveAutorebootRule(result);
+        await widget.store.client.saveAutorebootRule(
+          result,
+          schema: _state.schema,
+        );
         await _load();
         if (mounted) {
-          showToast(context, '定时重启计划已保存', level: ui.BannerLevel.success);
+          showToast(context, '定时重启计划已保存并生效', level: ui.BannerLevel.success);
         }
       } catch (e) {
         if (mounted) {
@@ -1095,6 +1098,66 @@ class _ScheduledRebootPageState extends State<ScheduledRebootPage> {
       } finally {
         if (mounted) setState(() => _busy = false);
       }
+    }
+  }
+
+  Future<void> _toggleAutorebootRule(AutorebootRule rule, bool enabled) async {
+    setState(() => _busy = true);
+    try {
+      await widget.store.client.saveAutorebootRule(
+        rule.copyWith(enabled: enabled),
+        schema: _state.schema,
+      );
+      await _load();
+      if (mounted) {
+        showToast(
+          context,
+          enabled ? '已启用定时重启计划' : '已暂停定时重启计划',
+          level: ui.BannerLevel.success,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        showToast(context, '切换状态失败：$e', level: ui.BannerLevel.error);
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _deleteAutorebootRule(AutorebootRule rule) async {
+    final confirmed = await ui.showFloatingDialog<bool>(
+      context: context,
+      child: ui.AlertDialog(
+        title: '删除定时重启计划',
+        destructive: true,
+        actions: [
+          ui.TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          ui.TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+        child: Text('确定删除「${rule.weekLabel} ${rule.timeText}」吗？'),
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await widget.store.client.deleteAutorebootRule(rule.section);
+      await _load();
+      if (mounted) {
+        showToast(context, '定时重启计划已删除', level: ui.BannerLevel.success);
+      }
+    } catch (e) {
+      if (mounted) {
+        showToast(context, '删除失败：$e', level: ui.BannerLevel.error);
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -1191,7 +1254,10 @@ class _ScheduledRebootPageState extends State<ScheduledRebootPage> {
                             children: [
                               Expanded(
                                 child: ui.PressRegion(
-                                  onTap: () => _editAutorebootRule(_state.rules[i]),
+                                  onTap: _busy
+                                      ? null
+                                      : () =>
+                                            _editAutorebootRule(_state.rules[i]),
                                   child: Padding(
                                     padding: const EdgeInsets.symmetric(
                                       vertical: 10,
@@ -1208,9 +1274,18 @@ class _ScheduledRebootPageState extends State<ScheduledRebootPage> {
                                           ),
                                         ),
                                         Text(
-                                          _state.rules[i].enabled
-                                              ? '自动执行重启'
-                                              : '已暂停',
+                                          [
+                                            _state.rules[i].enabled
+                                                ? '自动执行重启'
+                                                : '已暂停',
+                                            if (_state
+                                                .rules[i]
+                                                .dateConstraintText
+                                                .isNotEmpty)
+                                              _state
+                                                  .rules[i]
+                                                  .dateConstraintText,
+                                          ].join(' · '),
                                           style: ui.AppTextStyle.caption1
                                               .of(context)
                                               .copyWith(
@@ -1226,35 +1301,18 @@ class _ScheduledRebootPageState extends State<ScheduledRebootPage> {
                                 value: _state.rules[i].enabled,
                                 onChanged: _busy
                                     ? null
-                                    : (v) async {
-                                        setState(() => _busy = true);
-                                        await widget.store.client
-                                            .saveAutorebootRule(
-                                              _state.rules[i].copyWith(
-                                                enabled: v,
-                                              ),
-                                            );
-                                        await _load();
-                                        if (mounted) {
-                                          setState(() => _busy = false);
-                                        }
-                                      },
+                                    : (v) => _toggleAutorebootRule(
+                                        _state.rules[i],
+                                        v,
+                                      ),
                               ),
                               ui.IconButton(
                                 tooltip: '删除',
                                 onPressed: _busy
                                     ? null
-                                    : () async {
-                                        setState(() => _busy = true);
-                                        await widget.store.client
-                                            .deleteAutorebootRule(
-                                              _state.rules[i].section,
-                                            );
-                                        await _load();
-                                        if (mounted) {
-                                          setState(() => _busy = false);
-                                        }
-                                      },
+                                    : () => _deleteAutorebootRule(
+                                        _state.rules[i],
+                                      ),
                                 icon: ui.GlyphIcon(
                                   AppIcons.trash,
                                   size: 17,
@@ -1287,15 +1345,18 @@ class _ScheduledRebootPageState extends State<ScheduledRebootPage> {
                       children: [
                         Expanded(
                           child: ui.OutlinedButton(
-                            onPressed: () {
-                              const line =
-                                  '0 4 * * * sleep 5 && touch /etc/banner && reboot';
-                              if (!_cronCtrl.text.contains(line)) {
-                                _cronCtrl.text = _cronCtrl.text.trim().isEmpty
-                                    ? line
-                                    : '${_cronCtrl.text.trim()}\n$line';
-                              }
-                            },
+                            onPressed: _busy
+                                ? null
+                                : () {
+                                    const line =
+                                        '0 4 * * * sleep 5 && touch /etc/banner && reboot';
+                                    if (!_cronCtrl.text.contains(line)) {
+                                      _cronCtrl.text =
+                                          _cronCtrl.text.trim().isEmpty
+                                              ? line
+                                              : '${_cronCtrl.text.trim()}\n$line';
+                                    }
+                                  },
                             child: const Text('插入凌晨4点重启'),
                           ),
                         ),
@@ -1307,6 +1368,15 @@ class _ScheduledRebootPageState extends State<ScheduledRebootPage> {
                         ),
                       ],
                     ),
+                    if (_state.hasAutoreboot) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        '提示：带 #autoreboot_ 标记的条目由上方定时重启计划自动同步管理。',
+                        style: ui.AppTextStyle.caption1
+                            .of(context)
+                            .copyWith(color: cs.onSurfaceVariant),
+                      ),
+                    ],
                     const SizedBox(height: 8),
                   ],
                 ),
@@ -2947,9 +3017,13 @@ class _NatRuleEditorDialogState extends State<_NatRuleEditorDialog> {
 }
 
 class _AutorebootEditorDialog extends StatefulWidget {
-  const _AutorebootEditorDialog({this.initial});
+  const _AutorebootEditorDialog({
+    this.initial,
+    this.schema = AutorebootSchema.schedule,
+  });
 
   final AutorebootRule? initial;
+  final AutorebootSchema schema;
 
   @override
   State<_AutorebootEditorDialog> createState() =>
@@ -2958,14 +3032,14 @@ class _AutorebootEditorDialog extends StatefulWidget {
 
 class _AutorebootEditorDialogState extends State<_AutorebootEditorDialog> {
   static const _weeks = [
-    (0, '每天'),
-    (1, '周一'),
-    (2, '周二'),
-    (3, '周三'),
-    (4, '周四'),
-    (5, '周五'),
-    (6, '周六'),
-    (7, '周日'),
+    ('*', '每天'),
+    ('1', '周一'),
+    ('2', '周二'),
+    ('3', '周三'),
+    ('4', '周四'),
+    ('5', '周五'),
+    ('6', '周六'),
+    ('0', '周日'),
   ];
 
   late AutorebootRule _rule;
@@ -2975,7 +3049,12 @@ class _AutorebootEditorDialogState extends State<_AutorebootEditorDialog> {
   @override
   void initState() {
     super.initState();
-    _rule = widget.initial ?? const AutorebootRule(section: '');
+    _rule =
+        widget.initial ??
+        AutorebootRule(
+          section: '',
+          sectionType: widget.schema.sectionType,
+        );
     _hourCtrl = TextEditingController(text: '${_rule.hour}');
     _minCtrl = TextEditingController(text: '${_rule.minute}');
   }
@@ -2989,6 +3068,9 @@ class _AutorebootEditorDialogState extends State<_AutorebootEditorDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final presetWeeks = {for (final (w, _) in _weeks) w};
+    final hasCustomWeek = !presetWeeks.contains(_rule.week);
+
     return ui.AlertDialog(
       title: widget.initial == null ? '添加定时重启' : '编辑定时重启',
       hasFields: true,
@@ -3034,23 +3116,43 @@ class _AutorebootEditorDialogState extends State<_AutorebootEditorDialog> {
                   onPressed: () =>
                       setState(() => _rule = _rule.copyWith(week: w)),
                 ),
+              if (hasCustomWeek)
+                ui.Chip(
+                  label: _rule.weekLabel,
+                  selected: true,
+                  onPressed: () {},
+                ),
             ],
           ),
           Row(
             spacing: 8,
             children: [
               Expanded(
-                child: ui.TextField(
-                  controller: _hourCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const ui.InputDecoration(hintText: '小时 0-23'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 4,
+                  children: [
+                    const SheetFieldLabel('小时 (0-23)'),
+                    ui.TextField(
+                      controller: _hourCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: const ui.InputDecoration(hintText: '0-23'),
+                    ),
+                  ],
                 ),
               ),
               Expanded(
-                child: ui.TextField(
-                  controller: _minCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const ui.InputDecoration(hintText: '分钟 0-59'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 4,
+                  children: [
+                    const SheetFieldLabel('分钟 (0-59)'),
+                    ui.TextField(
+                      controller: _minCtrl,
+                      keyboardType: TextInputType.number,
+                      decoration: const ui.InputDecoration(hintText: '0-59'),
+                    ),
+                  ],
                 ),
               ),
             ],

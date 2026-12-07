@@ -1161,80 +1161,211 @@ extension UbusOpenWrtExtensions on UbusClient {
 
   // ==================== 4. Scheduled Reboot & Cron ====================
 
+  static AutorebootSchema detectAutorebootSchema(
+    Map<String, dynamic> uciAuto,
+    String? initScript,
+  ) {
+    for (final raw in uciAuto.values) {
+      final t = asStr(asMap(raw)['.type'])?.trim();
+      if (t == 'schedule') return AutorebootSchema.schedule;
+      if (t == 'login') return AutorebootSchema.login;
+    }
+    final script = initScript ?? '';
+    if (script.contains('setup_cron') ||
+        RegExp(r'config_foreach\s+\S+\s+schedule\b').hasMatch(script)) {
+      return AutorebootSchema.schedule;
+    }
+    if (RegExp(r'config_foreach\s+\S+\s+login\b').hasMatch(script) ||
+        script.contains('run_reboot')) {
+      return AutorebootSchema.login;
+    }
+    return AutorebootSchema.schedule;
+  }
+
   Future<ScheduledRebootState> fetchScheduledReboot() async {
-    final uciAuto = await tryUciGet('autoreboot');
-    final rules = <AutorebootRule>[];
-    var hasAutoreboot = uciAuto.isNotEmpty;
+    final uciFuture = tryUciGet('autoreboot');
+    final initFuture = tryReadTextFile('/etc/init.d/autoreboot');
+    final cronFuture = tryReadTextFile('/etc/crontabs/root');
+    final rcFuture = call('rc', 'list', {'name': 'cron'})
+        .then<Map<String, dynamic>>((v) => v)
+        .catchError((_) => const <String, dynamic>{});
+
+    final uciAuto = await uciFuture;
+    final initScript = await initFuture;
+    final cronText = await cronFuture ?? '';
+    final rc = await rcFuture;
+
+    final schema = detectAutorebootSchema(uciAuto, initScript);
+    final entries = <({int index, AutorebootRule rule})>[];
+    var hasAutoreboot = uciAuto.isNotEmpty || initScript != null;
+    var order = 0;
+
     uciAuto.forEach((sec, raw) {
       final m = asMap(raw);
-      if (m['.type'] == 'login' ||
-          m['.type'] == 'schedule' ||
+      final type = asStr(m['.type'])?.trim() ?? '';
+      if (type == 'schedule' ||
+          type == 'login' ||
           m.containsKey('hour') ||
           m.containsKey('week')) {
         hasAutoreboot = true;
-        rules.add(
-          AutorebootRule(
+        final secSchema = switch (type) {
+          'login' => AutorebootSchema.login,
+          'schedule' => AutorebootSchema.schedule,
+          _ => schema,
+        };
+        final enabledRaw = secSchema == AutorebootSchema.schedule
+            ? (m['enabled'] ?? m['enable'])
+            : (m['enable'] ?? m['enabled']);
+        entries.add((
+          index: asInt(m['.index']) ?? order,
+          rule: AutorebootRule(
             section: sec,
-            enabled: _uciBool(m['enable'] ?? m['enabled'], fallback: true),
-            week: asInt(m['week']) ?? 0,
-            hour: asInt(m['hour']) ?? 4,
-            minute: asInt(m['minute']) ?? 0,
+            sectionType: type.isEmpty ? secSchema.sectionType : type,
+            enabled: _uciBool(enabledRaw, fallback: false),
+            week: AutorebootRule.normalizeWeek(m['week'], schema: secSchema),
+            hour: (asInt(m['hour']) ?? 4).clamp(0, 23),
+            minute: (asInt(m['minute']) ?? 0).clamp(0, 59),
+            month: (asStr(m['month']) ?? '*').trim().isEmpty
+                ? '*'
+                : (asStr(m['month']) ?? '*').trim(),
+            day: (asStr(m['day']) ?? '*').trim().isEmpty
+                ? '*'
+                : (asStr(m['day']) ?? '*').trim(),
           ),
-        );
+        ));
       }
+      order++;
     });
-    if (!hasAutoreboot) {
-      final initStat = await tryReadTextFile('/etc/init.d/autoreboot');
-      hasAutoreboot = initStat != null;
-    }
 
-    final cronText = await tryReadTextFile('/etc/crontabs/root') ?? '';
-    bool cronRunning = false;
-    try {
-      final rc = await call('rc', 'list', {'name': 'cron'});
-      cronRunning = asBool(asMap(rc['cron'])['running']);
-    } catch (_) {}
+    entries.sort((a, b) => a.index.compareTo(b.index));
+    final rules = [for (final e in entries) e.rule];
+    final cronRunning = asBool(asMap(rc['cron'])['running']);
 
     return ScheduledRebootState(
       hasAutoreboot: hasAutoreboot,
+      schema: schema,
       rules: rules,
       crontabText: cronText,
       cronRunning: cronRunning,
     );
   }
 
-  Future<void> saveAutorebootRule(AutorebootRule rule) async {
-    final vals = <String, dynamic>{
-      'enable': rule.enabled ? '1' : '0',
-      'week': rule.week.toString(),
-      'hour': rule.hour.toString(),
-      'minute': rule.minute.toString(),
-    };
+  Future<void> _applyAutorebootService() async {
+    // Prefer synchronous init script execution so `/etc/crontabs/root` is
+    // updated before the caller immediately reloads the page.
+    var applied = false;
+    try {
+      final res = await execCommand('/etc/init.d/autoreboot', const ['restart']);
+      applied = res.ok;
+    } catch (_) {}
+
+    if (!applied) {
+      try {
+        await controlService('autoreboot', 'restart');
+        applied = true;
+        // `rc.init` spawns the init script asynchronously on procd.
+        if (!isMocked) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        }
+      } catch (_) {}
+    }
+
+    // Ensure crond picks up any newly generated `/etc/crontabs/root` even when
+    // cron wasn't previously running.
+    if (!applied) {
+      try {
+        await controlService('cron', 'restart');
+      } catch (_) {}
+    }
+  }
+
+  Future<void> saveAutorebootRule(
+    AutorebootRule rule, {
+    AutorebootSchema schema = AutorebootSchema.schedule,
+  }) async {
+    final effSchema = rule.section.isEmpty
+        ? schema
+        : switch (rule.sectionType) {
+            'login' => AutorebootSchema.login,
+            'schedule' => AutorebootSchema.schedule,
+            _ => schema,
+          };
+
+    final vals = effSchema == AutorebootSchema.schedule
+        ? <String, dynamic>{
+            'enabled': rule.enabled ? '1' : '0',
+            'week': rule.uciWeekValue(AutorebootSchema.schedule),
+            'hour': rule.hour.clamp(0, 23).toString(),
+            'minute': rule.minute.clamp(0, 59).toString(),
+            'month': rule.month.trim().isEmpty ? '*' : rule.month.trim(),
+            'day': rule.day.trim().isEmpty ? '*' : rule.day.trim(),
+          }
+        : <String, dynamic>{
+            'enable': rule.enabled ? '1' : '0',
+            'week': rule.uciWeekValue(AutorebootSchema.login),
+            'hour': rule.hour.clamp(0, 23).toString(),
+            'minute': rule.minute.clamp(0, 59).toString(),
+          };
+
     if (rule.section.isEmpty) {
-      await uciAddSection('autoreboot', 'login', vals);
+      await uciAddSection('autoreboot', effSchema.sectionType, vals);
     } else {
       await uciSetValues('autoreboot', rule.section, vals);
+      if (effSchema == AutorebootSchema.schedule) {
+        try {
+          await uciDeleteOptionOrSection(
+            'autoreboot',
+            rule.section,
+            option: 'enable',
+          );
+        } on UbusException catch (e) {
+          if (e.code != 4 && e.code != 5) rethrow;
+        }
+      }
     }
     await uciCommit('autoreboot');
-    try {
-      await controlService('autoreboot', 'restart');
-    } catch (_) {}
+    await _applyAutorebootService();
   }
 
   Future<void> deleteAutorebootRule(String section) async {
     await uciDeleteOptionOrSection('autoreboot', section);
     await uciCommit('autoreboot');
-    try {
-      await controlService('autoreboot', 'restart');
-    } catch (_) {}
+    await _applyAutorebootService();
   }
 
   Future<void> saveCrontab(String content) async {
-    final normalized = content.endsWith('\n') ? content : '$content\n';
+    final clean = content.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    final normalized = clean.trim().isEmpty
+        ? ''
+        : (clean.endsWith('\n') ? clean : '$clean\n');
     await writeTextFile('/etc/crontabs/root', normalized, mode: 384);
+    Object? lastErr;
     try {
       await controlService('cron', 'restart');
-    } catch (_) {}
+      lastErr = null;
+    } catch (e) {
+      lastErr = e;
+      try {
+        final res = await execCommand('/etc/init.d/cron', const ['restart']);
+        if (res.ok) {
+          lastErr = null;
+        } else {
+          lastErr = UbusException(
+            res.stderr.trim().isNotEmpty
+                ? res.stderr.trim()
+                : '重启 Cron 服务失败 (code ${res.code})',
+          );
+        }
+      } catch (e2) {
+        lastErr = e2;
+      }
+    }
+    if (lastErr != null) {
+      throw lastErr;
+    }
+    if (!isMocked) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
   }
 
   // ==================== 5. System Settings ====================

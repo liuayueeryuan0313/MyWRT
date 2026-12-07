@@ -61,6 +61,8 @@ class UbusClient {
   String? _sid;
   int _rpcId = 1;
   Set<String> _aclObjects = const {};
+  Map<String, Set<String>> _ubusAclMethods = const {};
+  final Set<String> _sshStagedUciConfigs = <String>{};
   Future<void>? _loginInFlight;
 
   String get baseUrl => _baseUrl;
@@ -72,6 +74,19 @@ class UbusClient {
   bool get isMocked => postOverride != null;
   Set<String> get aclObjects => _aclObjects;
   bool hasAcl(String object) => _aclObjects.contains(object);
+
+  bool _hasUbusMethodAcl(String object, String method) {
+    if (_ubusAclMethods.isEmpty) return true;
+    final wildcard = _ubusAclMethods['*'];
+    if (wildcard != null &&
+        (wildcard.contains('*') || wildcard.contains(method))) {
+      return true;
+    }
+    final methods = _ubusAclMethods[object];
+    if (methods == null) return false;
+    return methods.contains('*') || methods.contains(method);
+  }
+
   String get pinnedTlsSha256 => _tlsPolicy.pinnedSha256;
 
   void updatePinnedTlsSha256(String sha256) {
@@ -114,6 +129,13 @@ class UbusClient {
     _password = other._password;
     _sid = other._sid;
     _aclObjects = Set<String>.from(other._aclObjects);
+    _ubusAclMethods = {
+      for (final e in other._ubusAclMethods.entries)
+        e.key: Set<String>.from(e.value),
+    };
+    _sshStagedUciConfigs
+      ..clear()
+      ..addAll(other._sshStagedUciConfigs);
     detectedMldWifi = other.detectedMldWifi;
     _tlsPolicy.updatePin(other._tlsPolicy.pinnedSha256);
   }
@@ -374,6 +396,16 @@ class UbusClient {
       _sid = sid;
       final acls = asMap(asMap(res['acls'])['ubus']);
       _aclObjects = acls.keys.toSet();
+      final methodsMap = <String, Set<String>>{};
+      acls.forEach((obj, rawMethods) {
+        final set = <String>{};
+        for (final item in asList(rawMethods)) {
+          final m = item?.toString().trim() ?? '';
+          if (m.isNotEmpty) set.add(m);
+        }
+        if (set.isNotEmpty) methodsMap[obj] = set;
+      });
+      _ubusAclMethods = methodsMap;
       completer.complete();
     } catch (e, st) {
       completer.completeError(e, st);
@@ -389,6 +421,8 @@ class UbusClient {
     final sid = _sid;
     _sid = null;
     _aclObjects = const {};
+    _ubusAclMethods = const {};
+    _sshStagedUciConfigs.clear();
     detectedMldWifi = false;
     if (sid != null && sid.isNotEmpty) {
       try {
@@ -436,6 +470,19 @@ class UbusClient {
       }
     }
     final usedSid = sid;
+
+    // Special-case `uci.commit`:
+    // 1. If preceding `uci.set`/`add`/`delete` for this config fell back to SSH
+    //    (staging into `/tmp/.uci`), commit via SSH so deltas match.
+    // 2. Modern OpenWrt / ImmortalWrt `luci-base.json` grants `uci.apply`
+    //    rather than `uci.commit`. Calling `uci.commit` first and rotating SID
+    //    on `-32002` would abandon the session's `/tmp/run/rpcd/uci-<sid>`
+    //    delta directory! Always try `uci.apply(rollback: false)` on the SAME
+    //    `usedSid` before relogin or SSH fallback.
+    if (object == 'uci' && method == 'commit') {
+      return _callUciCommit(usedSid: usedSid, params: params);
+    }
+
     try {
       return await _rawCall(
         sid: usedSid,
@@ -444,6 +491,15 @@ class UbusClient {
         params: params,
       );
     } on UbusException catch (e) {
+      // If `session.login` already told us this ubus method is outside the
+      // session ACL (e.g. `file.read` / `file.exec`), try SSH fallback first
+      // without rotating `_sid` (which would orphan any staged ubus UCI delta).
+      if ((e.code == -32002 || e.code == 6) &&
+          _ubusAclMethods.isNotEmpty &&
+          !_hasUbusMethodAcl(object, method)) {
+        final sshRes = await _trySshFallbackForUbus(object, method, params);
+        if (sshRes != null) return sshRes;
+      }
       // `-32002` or status 6 can mean either an expired session OR an rpcd ACL
       // restriction on a valid session. Check whether another request already
       // rotated the SID; otherwise re-login once (deduplicated) and retry once.
@@ -479,6 +535,121 @@ class UbusClient {
       }
       rethrow;
     }
+  }
+
+  /// Commits staged UCI changes reliably across both classic OpenWrt
+  /// (`uci.commit`), modern ImmortalWrt/OpenWrt (`uci.apply` with
+  /// `rollback: false` on the same RPC session), and SSH fallback (`/tmp/.uci`).
+  Future<Map<String, dynamic>> _callUciCommit({
+    required String usedSid,
+    required Map<String, dynamic> params,
+  }) async {
+    final cfg = asStr(params['config']) ?? '';
+    if (cfg.isNotEmpty && _sshStagedUciConfigs.remove(cfg)) {
+      final sshRes = await _trySshFallbackForUbus('uci', 'commit', params);
+      if (sshRes != null) return sshRes;
+    }
+
+    Future<Map<String, dynamic>> runApplyOnSid(String sid) async {
+      try {
+        return await _rawCall(
+          sid: sid,
+          object: 'uci',
+          method: 'apply',
+          params: const {'rollback': false},
+        );
+      } on UbusException catch (e) {
+        // `rpcd/uci.c` returns UBUS_STATUS_NO_DATA (5) when no options changed
+        // (e.g. user clicked Save with identical values). Treat as a clean no-op.
+        if (e.code == 5) return const {};
+        rethrow;
+      }
+    }
+
+    final preferApply =
+        _ubusAclMethods.isNotEmpty &&
+        !_hasUbusMethodAcl('uci', 'commit') &&
+        _hasUbusMethodAcl('uci', 'apply');
+
+    if (preferApply) {
+      try {
+        return await runApplyOnSid(usedSid);
+      } on UbusException catch (e) {
+        if (e.code != -32002 && e.code != 6) rethrow;
+      }
+    } else {
+      try {
+        return await _rawCall(
+          sid: usedSid,
+          object: 'uci',
+          method: 'commit',
+          params: params,
+        );
+      } on UbusException catch (e) {
+        if (e.code != -32002 && e.code != 6) rethrow;
+        // Try `uci.apply` on the EXACT same `usedSid` before rotating session!
+        try {
+          return await runApplyOnSid(usedSid);
+        } on UbusException catch (applyErr) {
+          if (applyErr.code != -32002 && applyErr.code != 6) rethrow;
+        }
+      }
+    }
+
+    // Both `uci.commit` and `uci.apply` returned -32002/6 on `usedSid`.
+    // Try SSH fallback first if ACL doesn't allow either, else relogin once.
+    if (_ubusAclMethods.isNotEmpty &&
+        !_hasUbusMethodAcl('uci', 'commit') &&
+        !_hasUbusMethodAcl('uci', 'apply')) {
+      final sshRes = await _trySshFallbackForUbus('uci', 'commit', params);
+      if (sshRes != null) return sshRes;
+    }
+
+    if (_username.isNotEmpty) {
+      await _deduplicatedRelogin(failedSid: usedSid);
+      final freshSid = _sid;
+      if (freshSid != null && freshSid.isNotEmpty) {
+        try {
+          if (_ubusAclMethods.isNotEmpty &&
+              !_hasUbusMethodAcl('uci', 'commit') &&
+              _hasUbusMethodAcl('uci', 'apply')) {
+            return await runApplyOnSid(freshSid);
+          }
+          return await _rawCall(
+            sid: freshSid,
+            object: 'uci',
+            method: 'commit',
+            params: params,
+          );
+        } on UbusException catch (retryErr) {
+          if (retryErr.code == -32002 || retryErr.code == 6) {
+            try {
+              return await runApplyOnSid(freshSid);
+            } on UbusException catch (applyErr2) {
+              if (applyErr2.code != -32002 && applyErr2.code != 6) rethrow;
+            }
+            final sshRes = await _trySshFallbackForUbus('uci', 'commit', params);
+            if (sshRes != null) return sshRes;
+            throw UbusException(
+              '路由器 rpcd 未授权执行 uci.commit（请确认路由器 SSH 密码或私钥已配置）',
+              code: retryErr.code,
+              authError: false,
+              accessDenied: true,
+            );
+          }
+          rethrow;
+        }
+      }
+    }
+
+    final sshRes = await _trySshFallbackForUbus('uci', 'commit', params);
+    if (sshRes != null) return sshRes;
+    throw const UbusException(
+      '路由器 rpcd 未授权执行 uci.commit（请确认路由器 SSH 密码或私钥已配置）',
+      code: 6,
+      authError: false,
+      accessDenied: true,
+    );
   }
 
   /// Transparent SSH fallback when OpenWrt `rpcd` ACL rejects `file.*`, `uci.*`,
@@ -571,7 +742,10 @@ class UbusClient {
         });
         try {
           final r = await sshService.runCommand(profile, cmds.join(' && '));
-          if (r.ok) return const {};
+          if (r.ok) {
+            _sshStagedUciConfigs.add(cfg);
+            return const {};
+          }
         } catch (_) {}
         return null;
       }
@@ -599,7 +773,10 @@ class UbusClient {
         cmds.add('printf "%s" "\$SEC"');
         try {
           final r = await sshService.runCommand(profile, cmds.join(' && '));
-          if (r.ok) return {'section': r.stdout.trim()};
+          if (r.ok) {
+            _sshStagedUciConfigs.add(cfg);
+            return {'section': r.stdout.trim()};
+          }
         } catch (_) {}
         return null;
       }
@@ -622,7 +799,10 @@ class UbusClient {
           ];
           try {
             final r = await sshService.runCommand(profile, cmds.join(' && '));
-            if (r.ok) return const {};
+            if (r.ok) {
+              _sshStagedUciConfigs.add(cfg);
+              return const {};
+            }
           } catch (_) {}
           return null;
         }
@@ -634,7 +814,10 @@ class UbusClient {
               profile,
               'uci -q delete ${shellQuote('$cfg.$sec.$opt')}; rc=\$?; [ \$rc -eq 0 ] || [ \$rc -eq 1 ]',
             );
-            if (r.ok) return const {};
+            if (r.ok) {
+              _sshStagedUciConfigs.add(cfg);
+              return const {};
+            }
           } catch (_) {}
           return null;
         }
@@ -645,7 +828,10 @@ class UbusClient {
             profile,
             'uci -q delete ${shellQuote('$cfg.$sec')}',
           );
-          if (r.ok) return const {};
+          if (r.ok) {
+            _sshStagedUciConfigs.add(cfg);
+            return const {};
+          }
         } catch (_) {}
         return null;
       }

@@ -556,12 +556,14 @@ class DemoRouterBackend {
         },
       },
       'autoreboot': {
-        'cfg01b220': {
-          '.type': 'login',
-          'enable': '1',
-          'week': '0',
+        'cfg016bf2': {
+          '.type': 'schedule',
+          'enabled': '1',
+          'week': '*',
           'hour': '4',
           'minute': '30',
+          'month': '*',
+          'day': '*',
         },
       },
     };
@@ -626,9 +628,16 @@ https://downloads.immortalwrt.org/releases/24.10.2/packages/aarch64_cortex-a53/p
       '/etc/apk/repositories.d/customfeeds.list': '''# 自定义软件源（示例）
 # https://mirrors.tuna.tsinghua.edu.cn/openwrt/releases/24.10.2/packages/aarch64_cortex-a53/packages/packages.adb
 ''',
-      '/etc/crontabs/root': '''30 4 * * 0 /sbin/reboot
-0 3 * * * /usr/share/openclash/openclash_geoip.sh >/dev/null 2>&1
+      '/etc/crontabs/root': '''0 3 * * * /usr/share/openclash/openclash_geoip.sh >/dev/null 2>&1
 */15 * * * * /usr/libexec/maofan/collector --flush >/dev/null 2>&1
+30 4 * * * sleep 5 && touch /etc/banner && reboot #autoreboot_cfg016bf2
+''',
+      '/etc/init.d/autoreboot': '''#!/bin/sh /etc/rc.common
+START=50
+USE_PROCD=1
+CONF="autoreboot"
+setup_cron() { :; }
+start_service() { config_foreach setup_cron schedule; }
 ''',
       '/etc/dropbear/authorized_keys':
           'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKeyForMyWRTTestingOnly88888888888888 admin@macbook-pro\n',
@@ -2906,6 +2915,14 @@ https://downloads.immortalwrt.org/releases/24.10.2/packages/aarch64_cortex-a53/p
 
       case 'commit':
         _appendSyslog('uci: committed config \'$config\'');
+        if (config == 'autoreboot') {
+          _syncAutorebootCrontab();
+        }
+        return (code: 0, data: const {});
+
+      case 'apply':
+        _appendSyslog('uci: applied staged changes');
+        _syncAutorebootCrontab();
         return (code: 0, data: const {});
 
       default:
@@ -3108,12 +3125,16 @@ https://downloads.immortalwrt.org/releases/24.10.2/packages/aarch64_cortex-a53/p
           entry['running'] = true;
           if (name == 'openclash') {
             _uci['openclash']?['config']?['enable'] = '1';
+          } else if (name == 'autoreboot') {
+            _syncAutorebootCrontab();
           }
           break;
         case 'stop':
           entry['running'] = false;
           if (name == 'openclash') {
             _uci['openclash']?['config']?['enable'] = '0';
+          } else if (name == 'autoreboot') {
+            _syncAutorebootCrontab(clearOnly: true);
           }
           break;
         case 'enable':
@@ -3127,6 +3148,32 @@ https://downloads.immortalwrt.org/releases/24.10.2/packages/aarch64_cortex-a53/p
       return (code: 0, data: const {});
     }
     return (code: 0, data: const {});
+  }
+
+  void _syncAutorebootCrontab({bool clearOnly = false}) {
+    final existing = (_files['/etc/crontabs/root'] ?? '')
+        .split('\n')
+        .where((line) => line.trim().isNotEmpty && !line.contains('#autoreboot_'))
+        .toList();
+    if (!clearOnly) {
+      final auto = _uci['autoreboot'] ?? const {};
+      auto.forEach((sec, raw) {
+        final enabled = asStr(raw['enabled']) ?? asStr(raw['enable']) ?? '0';
+        if (enabled != '1') return;
+        final minute = asStr(raw['minute']) ?? '0';
+        final hour = asStr(raw['hour']) ?? '4';
+        final day = asStr(raw['day']) ?? '*';
+        final month = asStr(raw['month']) ?? '*';
+        final rawWeek = asStr(raw['week']) ?? '*';
+        final week = raw['.type'] == 'login' && rawWeek == '7' ? '*' : rawWeek;
+        existing.add(
+          '$minute $hour $day $month $week sleep 5 && touch /etc/banner && reboot #autoreboot_$sec',
+        );
+      });
+    }
+    _files['/etc/crontabs/root'] = existing.isEmpty
+        ? ''
+        : '${existing.join('\n')}\n';
   }
 
   // ==================== LuCI RPCs ====================
@@ -3348,6 +3395,20 @@ https://downloads.immortalwrt.org/releases/24.10.2/packages/aarch64_cortex-a53/p
   }
 
   Map<String, dynamic> _execSimulatedCommand(String cmd, List<String> args) {
+    if (cmd == '/etc/init.d/autoreboot') {
+      final action = args.isNotEmpty ? args.first : 'restart';
+      _syncAutorebootCrontab(clearOnly: action == 'stop');
+      return {'code': 0, 'stdout': '', 'stderr': ''};
+    }
+    if (cmd == '/etc/init.d/cron') {
+      final action = args.isNotEmpty ? args.first : 'restart';
+      final entry = _services.putIfAbsent(
+        'cron',
+        () => {'enabled': true, 'running': true, 'start': 50},
+      );
+      entry['running'] = action != 'stop';
+      return {'code': 0, 'stdout': '', 'stderr': ''};
+    }
     if (cmd == '/usr/libexec/package-manager-call') {
       final sub = args.isNotEmpty ? args.first : '';
       final target = args.length > 1 ? args[1] : '';

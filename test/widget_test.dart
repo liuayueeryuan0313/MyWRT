@@ -2575,5 +2575,359 @@ void main() {
         await settle(tester);
       },
     );
+
+    test(
+      'uci.commit automatically uses uci.apply on the same session when ACL omits commit',
+      () async {
+        final calls = <({String sid, String obj, String method, Map<String, dynamic> args})>[];
+        var loginCount = 0;
+        final client = UbusClient(
+          postOverride: (_, body) async {
+            final req = jsonDecode(body) as Map<String, dynamic>;
+            final params = req['params'] as List;
+            final sid = params[0].toString();
+            final obj = params[1].toString();
+            final method = params[2].toString();
+            final args = Map<String, dynamic>.from(params[3] as Map);
+            calls.add((sid: sid, obj: obj, method: method, args: args));
+
+            if (obj == 'session' && method == 'login') {
+              loginCount++;
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [
+                  0,
+                  {
+                    'ubus_rpc_session': 'sid_modern_$loginCount',
+                    'acls': {
+                      'ubus': {
+                        'uci': [
+                          'add',
+                          'apply',
+                          'changes',
+                          'confirm',
+                          'delete',
+                          'get',
+                          'order',
+                          'rename',
+                          'set',
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+            }
+            if (obj == 'uci' && method == 'commit') {
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'error': {'code': -32002, 'message': 'Access denied'},
+              });
+            }
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': req['id'],
+              'result': [0, {}],
+            });
+          },
+        );
+
+        await client.login(
+          baseUrl: 'http://10.0.0.1',
+          username: 'root',
+          password: 'pw',
+        );
+        await client.uciSetValues('autoreboot', 'cfg016bf2', {'enabled': '0'});
+        await client.uciCommit('autoreboot');
+
+        expect(loginCount, 1);
+        expect(
+          calls.any((c) => c.obj == 'uci' && c.method == 'commit'),
+          isFalse,
+        );
+        final applyCall = calls.lastWhere(
+          (c) => c.obj == 'uci' && c.method == 'apply',
+        );
+        expect(applyCall.sid, 'sid_modern_1');
+        expect(applyCall.args['rollback'], isFalse);
+
+        // Also verify dynamic fallback when ACL map is absent and commit returns -32002
+        final fallbackCalls = <({String sid, String method})>[];
+        var fbLogins = 0;
+        final fbClient = UbusClient(
+          postOverride: (_, body) async {
+            final req = jsonDecode(body) as Map<String, dynamic>;
+            final params = req['params'] as List;
+            final sid = params[0].toString();
+            final obj = params[1].toString();
+            final method = params[2].toString();
+            if (obj == 'session' && method == 'login') {
+              fbLogins++;
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [0, {'ubus_rpc_session': 'sid_fb_$fbLogins'}],
+              });
+            }
+            if (obj == 'uci') {
+              fallbackCalls.add((sid: sid, method: method));
+              if (method == 'commit') {
+                return jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': req['id'],
+                  'error': {'code': -32002, 'message': 'Access denied'},
+                });
+              }
+              if (method == 'apply') {
+                // Status 5 (NO_DATA) when saving unchanged values must be a clean no-op
+                return jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': req['id'],
+                  'result': [5],
+                });
+              }
+            }
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': req['id'],
+              'result': [0, {}],
+            });
+          },
+        );
+        await fbClient.login(
+          baseUrl: 'http://10.0.0.1',
+          username: 'root',
+          password: 'pw',
+        );
+        await fbClient.uciCommit('autoreboot');
+        expect(fbLogins, 1);
+        expect(fallbackCalls.map((e) => '${e.sid}:${e.method}').toList(), [
+          'sid_fb_1:commit',
+          'sid_fb_1:apply',
+        ]);
+      },
+    );
+
+    test(
+      'ScheduledReboot supports both ImmortalWrt schedule and LEDE login schemas',
+      () async {
+        // 1. ImmortalWrt schedule schema (`enabled`, `week: '*'`, `0=Sunday`, `month/day`)
+        Map<String, dynamic>? savedSetArgs;
+        Map<String, dynamic>? savedAddArgs;
+        String? deletedOpt;
+        var execRestarted = false;
+        final immClient = UbusClient(
+          postOverride: (_, body) async {
+            final req = jsonDecode(body) as Map<String, dynamic>;
+            final params = req['params'] as List;
+            final obj = params[1].toString();
+            final method = params[2].toString();
+            final args = Map<String, dynamic>.from(params[3] as Map);
+            if (obj == 'session' && method == 'login') {
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [0, {'ubus_rpc_session': 'sid_imm'}],
+              });
+            }
+            if (obj == 'uci' && method == 'get' && args['config'] == 'autoreboot') {
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [
+                  0,
+                  {
+                    'values': {
+                      'cfg026bf2': {
+                        '.type': 'schedule',
+                        '.index': 1,
+                        'enabled': '0',
+                        'week': '0',
+                        'hour': '3',
+                        'minute': '15',
+                        'month': '*',
+                        'day': '*',
+                      },
+                      'cfg016bf2': {
+                        '.type': 'schedule',
+                        '.index': 0,
+                        'enabled': '1',
+                        'enable': '0', // stale legacy key must not override `enabled`
+                        'week': '*',
+                        'hour': '2',
+                        'minute': '0',
+                        'month': '*',
+                        'day': '*',
+                      },
+                    },
+                  },
+                ],
+              });
+            }
+            if (obj == 'uci' && method == 'set') {
+              savedSetArgs = args;
+            }
+            if (obj == 'uci' && method == 'add') {
+              savedAddArgs = args;
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [0, {'section': 'cfg036bf2'}],
+              });
+            }
+            if (obj == 'uci' && method == 'delete' && args['option'] != null) {
+              deletedOpt = args['option'].toString();
+            }
+            if (obj == 'file' &&
+                method == 'exec' &&
+                args['command'] == '/etc/init.d/autoreboot') {
+              execRestarted = true;
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [0, {'code': 0, 'stdout': '', 'stderr': ''}],
+              });
+            }
+            if (obj == 'rc' && method == 'list') {
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [0, {'cron': {'running': true}}],
+              });
+            }
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': req['id'],
+              'result': [0, {}],
+            });
+          },
+        );
+        await immClient.login(
+          baseUrl: 'http://10.0.0.1',
+          username: 'root',
+          password: 'pw',
+        );
+
+        final state = await immClient.fetchScheduledReboot();
+        expect(state.schema, AutorebootSchema.schedule);
+        expect(state.rules.length, 2);
+        // Sorted by `.index`
+        expect(state.rules[0].section, 'cfg016bf2');
+        expect(state.rules[0].enabled, isTrue);
+        expect(state.rules[0].week, '*');
+        expect(state.rules[0].weekLabel, '每天');
+        expect(state.rules[1].section, 'cfg026bf2');
+        expect(state.rules[1].enabled, isFalse);
+        expect(state.rules[1].week, '0');
+        expect(state.rules[1].weekLabel, '周日');
+
+        // Edit existing schedule rule
+        await immClient.saveAutorebootRule(
+          state.rules[0].copyWith(enabled: false, week: '4', hour: 5, minute: 30),
+          schema: state.schema,
+        );
+        expect(savedSetArgs?['section'], 'cfg016bf2');
+        expect(savedSetArgs?['values'], {
+          'enabled': '0',
+          'week': '4',
+          'hour': '5',
+          'minute': '30',
+          'month': '*',
+          'day': '*',
+        });
+        expect(deletedOpt, 'enable');
+        expect(execRestarted, isTrue);
+
+        // Add new schedule rule
+        await immClient.saveAutorebootRule(
+          const AutorebootRule(section: '', enabled: true, week: '*', hour: 4, minute: 0),
+          schema: state.schema,
+        );
+        expect(savedAddArgs?['type'], 'schedule');
+        expect(savedAddArgs?['values'], {
+          'enabled': '1',
+          'week': '*',
+          'hour': '4',
+          'minute': '0',
+          'month': '*',
+          'day': '*',
+        });
+
+        // 2. Legacy LEDE login schema (`enable`, `week: '7'` == 每天)
+        Map<String, dynamic>? ledeAddArgs;
+        final ledeClient = UbusClient(
+          postOverride: (_, body) async {
+            final req = jsonDecode(body) as Map<String, dynamic>;
+            final params = req['params'] as List;
+            final obj = params[1].toString();
+            final method = params[2].toString();
+            final args = Map<String, dynamic>.from(params[3] as Map);
+            if (obj == 'session' && method == 'login') {
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [0, {'ubus_rpc_session': 'sid_lede'}],
+              });
+            }
+            if (obj == 'uci' && method == 'get' && args['config'] == 'autoreboot') {
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [
+                  0,
+                  {
+                    'values': {
+                      'cfg01': {
+                        '.type': 'login',
+                        'enable': '1',
+                        'week': '7',
+                        'hour': '4',
+                        'minute': '30',
+                      },
+                    },
+                  },
+                ],
+              });
+            }
+            if (obj == 'uci' && method == 'add') {
+              ledeAddArgs = args;
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [0, {'section': 'cfg02'}],
+              });
+            }
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': req['id'],
+              'result': [0, {}],
+            });
+          },
+        );
+        await ledeClient.login(
+          baseUrl: 'http://10.0.0.1',
+          username: 'root',
+          password: 'pw',
+        );
+        final ledeState = await ledeClient.fetchScheduledReboot();
+        expect(ledeState.schema, AutorebootSchema.login);
+        expect(ledeState.rules.single.week, '*');
+        expect(ledeState.rules.single.weekLabel, '每天');
+
+        await ledeClient.saveAutorebootRule(
+          const AutorebootRule(section: '', enabled: true, week: '*', hour: 5, minute: 0),
+          schema: ledeState.schema,
+        );
+        expect(ledeAddArgs?['type'], 'login');
+        expect(ledeAddArgs?['values'], {
+          'enable': '1',
+          'week': '7',
+          'hour': '5',
+          'minute': '0',
+        });
+      },
+    );
   });
 }
