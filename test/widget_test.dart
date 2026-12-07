@@ -1,0 +1,2579 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:maofan_router/data/format_utils.dart';
+import 'package:maofan_router/data/models.dart';
+import 'package:maofan_router/data/openclash_controller.dart';
+import 'package:maofan_router/data/prefs_store.dart';
+import 'package:maofan_router/data/router_store.dart';
+import 'package:maofan_router/data/security_utils.dart';
+import 'package:maofan_router/data/ubus_client.dart';
+import 'package:maofan_router/data/ubus_openwrt_ext.dart';
+import 'package:maofan_router/main.dart';
+import 'package:maofan_router/ui/app_icons.dart';
+import 'package:maofan_router/ui/localizations.dart';
+import 'package:maofan_router/ui/perf_utils.dart';
+import 'package:maofan_router/views/settings_view.dart';
+import 'package:prism_ui/prism_ui.dart' as ui;
+
+Map<String, dynamic> _sampleSnapshotJson() => {
+  'time': 1765018800,
+  'uptime': 259500,
+  'board': {
+    'model': 'OpenWrt Reference Router',
+    'release': 'ImmortalWrt 24.10.2',
+  },
+  'wan': {
+    'name': 'ppope',
+    'role': 'wan',
+    'bypass': false,
+    'up': true,
+    'device': 'pppoe-ppope',
+    'proto': 'pppoe',
+    'ip': '203.0.113.55',
+    'gateway': '203.0.113.1',
+    'gateway_latency_ms': 1.4,
+    'dns': ['223.5.5.5', '119.29.29.29'],
+    'ipv6_addr': '2001:db8:1234::1',
+    'ipv6_prefix': '2001:db8:1234::/60',
+    'online_count': 2,
+    'total_count': 2,
+    'multi': true,
+  },
+  'wans': [
+    {
+      'name': 'ppope',
+      'label': 'PPOPE',
+      'role': 'wan',
+      'bypass': false,
+      'up': true,
+      'device': 'pppoe-ppope',
+      'proto': 'pppoe',
+      'metric': 0,
+      'uptime': 86420,
+      'ip': '203.0.113.55',
+      'gateway': '203.0.113.1',
+      'gateway_latency_ms': 1.4,
+      'dns': ['223.5.5.5', '119.29.29.29'],
+      'nat': {
+        'type': 'open',
+        'mapped_ip': '203.0.113.55',
+        'mapped_port': 54321,
+      },
+    },
+    {
+      'name': 'modem',
+      'label': 'MODEM',
+      'role': 'wan',
+      'bypass': false,
+      'up': true,
+      'device': 'wan',
+      'proto': 'static',
+      'metric': 100,
+      'ip': '192.168.1.2',
+    },
+  ],
+  'counters': {'rx': 9876543210, 'tx': 1234567890},
+  'latest_rate': {'rx': 4521984.0, 'tx': 842100.0},
+  'cpu': {'total': 2000, 'idle': 1600},
+  'cpu_cores': 4,
+  'cpu_freq_mhz': 1512,
+  'cpu_percent': 18.5,
+  'memory': {
+    'total': 986710016,
+    'free': 312000000,
+    'shared': 12000000,
+    'buffered': 42000000,
+    'available': 520000000,
+    'cached': 166000000,
+  },
+  'storage': {'btotal': 2097152, 'bavail': 1572864, 'frsize': 1024},
+  'temperature': 56.2,
+  'temperatures': {
+    'cpu': 56.2,
+    'wifi': 52.0,
+    'wifi_details': [
+      {'band': 'ath11k', 'temp': 52.0},
+    ],
+  },
+  'features': {
+    'offload': {'enabled': true, 'mode': 'hw', 'label': '硬件加速'},
+    'congestion': {'enabled': true, 'algo': 'bbr', 'label': 'BBR 拥塞控制'},
+    'fullcone': {'enabled': true, 'label': 'FullCone NAT'},
+  },
+  'connections': {'count': 412, 'max': 16384},
+  'radios': [
+    {
+      'device': 'phy0-ap0',
+      'ssid': '814-5G',
+      'band': '5 GHz',
+      'channel': 149,
+      'frequency': 5745,
+      'htmode': 'HE80',
+      'encryption': 'WPA2/WPA3',
+      'clients': 6,
+    },
+    {
+      'device': 'phy2-ap0',
+      'ssid': '814-Gaming',
+      'band': '5 GHz',
+      'channel': 48,
+      'frequency': 5240,
+      'htmode': 'HE160',
+      'encryption': 'WPA2/WPA3',
+      'clients': 10,
+    },
+    {
+      'device': 'phy1-ap0',
+      'ssid': '814',
+      'band': '2.4 GHz',
+      'channel': 6,
+      'frequency': 2437,
+      'htmode': 'HE20',
+      'encryption': 'WPA2',
+      'clients': 2,
+    },
+  ],
+  'clients': [
+    {
+      'mac': 'aa:bb:cc:dd:ee:01',
+      'name': 'iPhone 16 Pro',
+      'hostname': 'iPhone',
+      'ip': '10.0.0.101',
+      'state': 'REACHABLE',
+      'online': true,
+      'access': 'Wi-Fi · 5 GHz',
+      'signal': -52,
+      'wireless': {
+        'band': '5 GHz',
+        'signal': -52,
+        'noise': -95,
+        'connected_time': 7240,
+        'wifi_gen': 'Wi-Fi 6',
+        'mhz': 80,
+        'nss': 2,
+        'rx_rate': 1201.0,
+        'tx_rate': 1201.0,
+      },
+      'dhcp_static': true,
+      'conns': 34,
+    },
+    {
+      'mac': 'aa:bb:cc:dd:ee:02',
+      'name': 'Alpha-MacBook',
+      'hostname': 'Alpha-MacBook',
+      'ip': '10.0.0.12',
+      'state': 'REACHABLE',
+      'online': true,
+      'access': '有线',
+      'dhcp_static': false,
+      'conns': 88,
+    },
+  ],
+  'offline_clients': [
+    {
+      'mac': 'aa:bb:cc:dd:ee:03',
+      'name': 'PS5',
+      'hostname': 'PS5',
+      'ip': '10.0.0.120',
+      'state': 'OFFLINE',
+      'online': false,
+      'last_seen': 1765010000,
+      'access': '历史记录',
+    },
+  ],
+  'traffic_stats': {
+    'dates': [
+      '2026-12-01',
+      '2026-12-02',
+      '2026-12-03',
+      '2026-12-04',
+      '2026-12-05',
+      '2026-12-06',
+      '2026-12-07',
+    ],
+    'daily': [
+      [1000000000, 200000000],
+      [1500000000, 300000000],
+      [800000000, 150000000],
+      [2200000000, 500000000],
+      [1900000000, 410000000],
+      [2500000000, 620000000],
+      [1400000000, 310000000],
+    ],
+    'hourly': List.generate(
+      24,
+      (i) => [(i + 1) * 40000000, (i + 1) * 9000000],
+    ),
+    'current_hour': 19,
+  },
+  'accounting': {
+    'available': true,
+    'source': 'conntrack',
+    'period': '近 7 天',
+    'interval': 30,
+    'totals': {
+      'aa:bb:cc:dd:ee:01': {'rx': 4500000000, 'tx': 800000000},
+      'aa:bb:cc:dd:ee:02': {'rx': 8000000000, 'tx': 900000000},
+    },
+    'today': {
+      'aa:bb:cc:dd:ee:01': {'rx': 650000000, 'tx': 120000000},
+      'aa:bb:cc:dd:ee:02': {'rx': 200000000, 'tx': 40000000},
+    },
+    'daily': {
+      'dates': [
+        '2026-12-01',
+        '2026-12-02',
+        '2026-12-03',
+        '2026-12-04',
+        '2026-12-05',
+        '2026-12-06',
+        '2026-12-07',
+      ],
+      'by_mac': {
+        'aa:bb:cc:dd:ee:01': [
+          [500000000, 100000000],
+          [600000000, 110000000],
+          [700000000, 120000000],
+          [800000000, 130000000],
+          [600000000, 110000000],
+          [650000000, 110000000],
+          [650000000, 120000000],
+        ],
+      },
+    },
+    'rates': {
+      'aa:bb:cc:dd:ee:01': {
+        'rx': 1520000.0,
+        'tx': 220000.0,
+        'h': [
+          [400000.0, 50000.0],
+          [900000.0, 120000.0],
+          [1520000.0, 220000.0],
+        ],
+      },
+      'aa:bb:cc:dd:ee:02': {
+        'rx': 120000.0,
+        'tx': 30000.0,
+        'h': [],
+      },
+    },
+  },
+  'collector': {'running': true, 'interval': 3, 'samples': 240},
+  'ports': [
+    {
+      'name': 'wan',
+      'label': 'PPOPE',
+      'role': 'wan',
+      'media': 'rj45',
+      'up': true,
+      'speed': 1000,
+    },
+    {
+      'name': 'lan1',
+      'label': 'LAN1',
+      'role': 'lan',
+      'media': 'rj45',
+      'up': true,
+      'speed': 2500,
+    },
+    {
+      'name': 'lan2',
+      'label': 'LAN2',
+      'role': 'lan',
+      'media': 'rj45',
+      'up': false,
+    },
+  ],
+  'usb_ports': [
+    {
+      'name': 'usb1',
+      'label': 'USB 3.0',
+      'role': 'usb',
+      'media': 'usb',
+      'up': false,
+    },
+  ],
+  'nat': {'type': 'open', 'mapped_ip': '203.0.113.55', 'mapped_port': 54321},
+  'nat_running': false,
+  'settings': {
+    'wan': 'auto',
+    'nav_layout': 'side',
+    'temp_layout': 'grid',
+    'brand_title': '',
+    'wallpaper_mode': 'bing',
+    'update_check': true,
+    'interfaces': [
+      {
+        'name': 'ppope',
+        'up': true,
+        'proto': 'pppoe',
+        'device': 'pppoe-ppope',
+      },
+    ],
+  },
+  'history': {
+    'interval': 3,
+    'wan': [
+      [1765018791, 1200000.0, 200000.0],
+      [1765018794, 2400000.0, 350000.0],
+      [1765018797, 3800000.0, 620000.0],
+      [1765018800, 4521984.0, 842100.0],
+    ],
+  },
+};
+
+UbusClient _buildMockClient({
+  bool expireOnce = false,
+  bool denyWirelessStatus = true,
+}) {
+  var loginCount = 0;
+  var snapshotCalls = 0;
+  return UbusClient(
+    postOverride: (uri, body) async {
+      final req = jsonDecode(body) as Map<String, dynamic>;
+      final params = req['params'] as List<dynamic>;
+      final obj = params[1] as String;
+      final method = params[2] as String;
+      final args = params.length >= 4 && params[3] is Map
+          ? Map<String, dynamic>.from(params[3] as Map)
+          : const <String, dynamic>{};
+      final id = req['id'];
+
+      Map<String, dynamic> ok(Object payload) => {
+        'jsonrpc': '2.0',
+        'id': id,
+        'result': [0, payload],
+      };
+
+      if (uri.host == '192.0.2.1') {
+        throw const UbusException('连接路由器超时，请检查局域网连接与地址');
+      }
+      if (obj == 'session' && method == 'login') {
+        loginCount++;
+        return jsonEncode(
+          ok({
+            'ubus_rpc_session': 'sid-$loginCount',
+            'acls': {
+              'ubus': {'maofan': ['snapshot']},
+            },
+          }),
+        );
+      }
+      if (obj == 'maofan' && method == 'snapshot') {
+        snapshotCalls++;
+        if (expireOnce && snapshotCalls == 1) {
+          return jsonEncode({
+            'jsonrpc': '2.0',
+            'id': id,
+            'result': [6],
+          });
+        }
+        return jsonEncode(ok(_sampleSnapshotJson()));
+      }
+      if (obj == 'maofan' && method == 'connections') {
+        return jsonEncode(
+          ok({
+            'time': 1765018800,
+            'summary': {
+              'total': 412,
+              'max': 16384,
+              'tcp': 300,
+              'tcp_established': 260,
+              'tcp_closing': 12,
+              'udp': 108,
+              'udp_assured': 80,
+              'other': 4,
+            },
+            'devices': [
+              {
+                'key': 'aa:bb:cc:dd:ee:01',
+                'ip': '10.0.0.101',
+                'mac': 'aa:bb:cc:dd:ee:01',
+                'name': 'iPhone 16 Pro',
+                'count': 34,
+                'tcp': 24,
+                'udp': 10,
+              },
+            ],
+            'matched': 1,
+            'limit': 120,
+            'entries': [
+              {
+                'proto': 'tcp',
+                'state': 'ESTABLISHED',
+                'state_group': 'established',
+                'src_ip': '10.0.0.101',
+                'src_port': 51234,
+                'dst_ip': '142.250.72.46',
+                'dst_port': 443,
+                'service': 'HTTPS',
+                'device_name': 'iPhone 16 Pro',
+                'timeout': 3600,
+                'bytes': 1250000,
+                'packets': 940,
+              },
+            ],
+          }),
+        );
+      }
+      if (obj == 'uci' && method == 'get') {
+        final cfg = args['config'];
+        if (cfg == 'wireless') {
+          return jsonEncode(
+            ok({
+              'values': {
+                'radio0': {
+                  '.type': 'wifi-device',
+                  'band': '5g',
+                  'channel': '149',
+                  'htmode': 'HE80',
+                  'country': 'US',
+                  'txpower': '24',
+                },
+                'radio1': {
+                  '.type': 'wifi-device',
+                  'band': '2g',
+                  'channel': '6',
+                  'htmode': 'HE20',
+                },
+                'radio2': {
+                  '.type': 'wifi-device',
+                  'band': '5g',
+                  'channel': '48',
+                  'htmode': 'HE160',
+                },
+                'wifinet0': {
+                  '.type': 'wifi-iface',
+                  'device': 'radio0',
+                  'ssid': '814-5G',
+                  'encryption': 'sae-mixed',
+                  'key': 'testpass1234',
+                },
+                'wifinet1': {
+                  '.type': 'wifi-iface',
+                  'device': 'radio1',
+                  'ssid': '814',
+                  'encryption': 'psk2',
+                  'key': 'testpass1234',
+                },
+                'wifinet2': {
+                  '.type': 'wifi-iface',
+                  'device': 'radio2',
+                  'ssid': '814-Gaming',
+                  'encryption': 'sae-mixed',
+                  'key': 'testpass1234',
+                },
+              },
+            }),
+          );
+        }
+        if (cfg == 'network') {
+          return jsonEncode(
+            ok({
+              'values': {
+                'ppope': {
+                  '.type': 'interface',
+                  'proto': 'pppoe',
+                  'device': 'wan',
+                  'username': 'broadband01',
+                  'peerdns': '0',
+                  'dns': ['223.5.5.5', '119.29.29.29'],
+                  'mtu': '1492',
+                },
+                'lan': {
+                  '.type': 'interface',
+                  'proto': 'static',
+                  'device': 'br-lan',
+                  'ipaddr': '10.0.0.1',
+                  'netmask': '255.255.255.0',
+                },
+              },
+            }),
+          );
+        }
+        if (cfg == 'upnpd') {
+          return jsonEncode(
+            ok({
+              'values': {
+                'config': {
+                  '.type': 'upnpd',
+                  'enabled': '1',
+                  'enable_upnp': '1',
+                  'enable_natpmp': '1',
+                  'secure_mode': '1',
+                  'igdv1': '0',
+                  'download': '2048',
+                  'upload': '1024',
+                  'external_iface': 'ppope',
+                  'internal_iface': 'lan',
+                  'port': '5000',
+                  'clean_ruleset_threshold': '20',
+                  'clean_ruleset_interval': '600',
+                },
+                'cfg02a1b2': {
+                  '.type': 'perm_rule',
+                  'action': 'allow',
+                  'ext_ports': '1024-65535',
+                  'int_addr': '10.0.0.0/24',
+                  'int_ports': '1024-65535',
+                  'comment': 'Allow LAN',
+                },
+              },
+            }),
+          );
+        }
+        if (cfg == 'openclash') {
+          return jsonEncode(
+            ok({
+              'values': {
+                'en_mode': 'fake-ip-tun',
+                'cn_port': '9090',
+                'enable_meta_core': '1',
+                'config_path': '/etc/openclash/config/main.yaml',
+              },
+            }),
+          );
+        }
+        if (cfg == 'samba4') {
+          return jsonEncode(
+            ok({
+              'values': {
+                'cfg01': {
+                  '.type': 'samba',
+                  'workgroup': 'WORKGROUP',
+                  'description': 'MyWRT NAS',
+                  'interface': 'lan',
+                  'allow_legacy_protocols': '0',
+                },
+                'share01': {
+                  '.type': 'sambashare',
+                  'name': 'NAS',
+                  'path': '/mnt/sda1',
+                  'read_only': 'no',
+                  'guest_ok': 'yes',
+                  'browseable': 'yes',
+                },
+              },
+            }),
+          );
+        }
+      }
+      if ((obj == 'network.wireless' && method == 'status') ||
+          (obj == 'luci-rpc' && method == 'getWirelessDevices')) {
+        if (denyWirelessStatus) {
+          return jsonEncode({
+            'jsonrpc': '2.0',
+            'id': id,
+            'result': [6],
+          });
+        }
+      }
+      if (obj == 'network.interface' && method == 'dump') {
+        return jsonEncode(
+          ok({
+            'interface': [
+              {
+                'interface': 'ppope',
+                'proto': 'pppoe',
+                'up': true,
+                'l3_device': 'pppoe-ppope',
+                'uptime': 86420,
+                'ipv4-address': [
+                  {'address': '203.0.113.55', 'mask': 32},
+                ],
+              },
+              {
+                'interface': 'lan',
+                'proto': 'static',
+                'up': true,
+                'l3_device': 'br-lan',
+                'ipv4-address': [
+                  {'address': '10.0.0.1', 'mask': 24},
+                ],
+              },
+            ],
+          }),
+        );
+      }
+      if (obj == 'luci.upnp' && method == 'get_status') {
+        return jsonEncode(
+          ok({
+            'rules': [
+              {
+                'num': 1,
+                'proto': 'UDP',
+                'extport': 3074,
+                'intaddr': '10.0.0.120',
+                'intport': 3074,
+                'descr': 'PS5 Online',
+                'bytes': 512000,
+              },
+            ],
+          }),
+        );
+      }
+      if (obj == 'rc' && method == 'list') {
+        return jsonEncode(
+          ok({
+            'openclash': {'enabled': true, 'running': true, 'start': 99},
+            'samba4': {'enabled': true, 'running': true, 'start': 60},
+            'maofan-collector': {'enabled': true, 'running': true, 'start': 95},
+            'homeproxy': {'enabled': true, 'running': false, 'start': 99},
+          }),
+        );
+      }
+      if (obj == 'log' && method == 'read') {
+        return jsonEncode(
+          ok({
+            'log': [
+              {
+                'time': 1765018799,
+                'facility': 'daemon',
+                'priority': 'info',
+                'text': 'dnsmasq-dhcp[1234]: DHCPACK(br-lan) 10.0.0.101',
+              },
+            ],
+          }),
+        );
+      }
+      if (obj == 'luci' && method == 'getRealtimeStats') {
+        final mode = args['mode'];
+        if (mode == 'load') {
+          return jsonEncode(
+            ok({
+              'result': [
+                [1765018790, 24, 31, 19],
+                [1765018795, 28, 32, 20],
+              ],
+            }),
+          );
+        }
+        if (mode == 'interface') {
+          return jsonEncode(
+            ok({
+              'result': [
+                [1765018790, 1000000, 1000, 500000, 800],
+                [1765018795, 2200000, 2100, 900000, 1200],
+              ],
+            }),
+          );
+        }
+        if (mode == 'wireless') {
+          return jsonEncode(
+            ok({
+              'result': [
+                [1765018790, 866000, -48, -92],
+                [1765018795, 1201000, -46, -92],
+              ],
+            }),
+          );
+        }
+        if (mode == 'conntrack') {
+          return jsonEncode(
+            ok({
+              'result': [
+                [1765018790, 40, 110, 8],
+                [1765018795, 42, 118, 9],
+              ],
+            }),
+          );
+        }
+      }
+      if (obj == 'luci' && method == 'getMountPoints') {
+        return jsonEncode(
+          ok({
+            'result': [
+              {
+                'mount': '/overlay',
+                'device': 'overlayfs:/overlay',
+                'size': 268435456,
+                'free': 201326592,
+              },
+            ],
+          }),
+        );
+      }
+      if (obj == 'luci' && method == 'getUnixtime') {
+        return jsonEncode(ok({'result': 1765018800}));
+      }
+      if (obj == 'luci' && method == 'getTimezones') {
+        return jsonEncode(
+          ok({
+            'result': {'Asia/Shanghai': 'CST-8', 'UTC': 'UTC'},
+          }),
+        );
+      }
+      if (obj == 'luci' && method == 'getFeatures') {
+        return jsonEncode(ok({'apk': true}));
+      }
+      if (obj == 'luci' && method == 'getLEDs') {
+        return jsonEncode(ok({}));
+      }
+      if (obj == 'file' && method == 'exec') {
+        final cmd = args['command']?.toString() ?? '';
+        final execArgs = asList(args['params']);
+        if (cmd.contains('package-manager-call')) {
+          final sub = execArgs.isNotEmpty ? execArgs.first.toString() : '';
+          if (sub == 'list-installed') {
+            return jsonEncode(
+              ok({
+                'code': 0,
+                'stdout': 'luci-app-firewall - 25.001 - OpenWrt Firewall UI\n',
+                'stderr': '',
+              }),
+            );
+          }
+          if (sub == 'list-available') {
+            return jsonEncode(
+              ok({
+                'code': 0,
+                'stdout':
+                    'luci-app-firewall - 25.002 - OpenWrt Firewall UI\nhtop - 3.3.0 - Interactive process viewer\n',
+                'stderr': '',
+              }),
+            );
+          }
+        }
+        if (cmd.contains('sysupgrade')) {
+          return jsonEncode(
+            ok({'code': 0, 'stdout': '/etc/config/network\n/etc/config/firewall\n', 'stderr': ''}),
+          );
+        }
+        return jsonEncode(ok({'code': 0, 'stdout': '', 'stderr': ''}));
+      }
+      if (obj == 'file' && method == 'read') {
+        final p = args['path']?.toString() ?? '';
+        if (p == '/etc/openclash/openclash_version') {
+          return jsonEncode(ok({'data': 'v0.46.086-beta\n'}));
+        }
+        if (p == '/etc/apk/repositories') {
+          return jsonEncode(ok({'data': 'https://downloads.immortalwrt.org/snapshots\n'}));
+        }
+        if (p == '/etc/dropbear/authorized_keys') {
+          return jsonEncode(ok({'data': 'ssh-ed25519 AAAAtest mywrt@phone\n'}));
+        }
+        if (p == '/etc/crontabs/root') {
+          return jsonEncode(ok({'data': '0 4 * * * sleep 5 && reboot\n'}));
+        }
+        return jsonEncode(ok({'data': ''}));
+      }
+      if (obj == 'uci' && method == 'get' && args['config'] == 'firewall') {
+        return jsonEncode(
+          ok({
+            'values': {
+              'cfg01': {
+                '.type': 'defaults',
+                'syn_flood': '1',
+                'input': 'ACCEPT',
+                'output': 'ACCEPT',
+                'forward': 'REJECT',
+              },
+              'cfg02': {
+                '.type': 'zone',
+                'name': 'lan',
+                'input': 'ACCEPT',
+                'output': 'ACCEPT',
+                'forward': 'ACCEPT',
+                'network': ['lan'],
+              },
+              'cfg03': {
+                '.type': 'zone',
+                'name': 'wan',
+                'input': 'REJECT',
+                'output': 'ACCEPT',
+                'forward': 'REJECT',
+                'masq': '1',
+                'mtu_fix': '1',
+                'network': ['wan'],
+              },
+            },
+          }),
+        );
+      }
+      if (obj == 'uci' && method == 'get' && args['config'] == 'system') {
+        return jsonEncode(
+          ok({
+            'values': {
+              'cfg01': {
+                '.type': 'system',
+                'hostname': 'MyWRT-Test',
+                'zonename': 'Asia/Shanghai',
+                'timezone': 'CST-8',
+                'log_size': '64',
+              },
+              'ntp': {
+                '.type': 'timeserver',
+                'enabled': '1',
+                'server': ['ntp.aliyun.com'],
+              },
+            },
+          }),
+        );
+      }
+      if (obj == 'uci' && method == 'get' && args['config'] == 'dropbear') {
+        return jsonEncode(
+          ok({
+            'values': {
+              'cfg01': {
+                '.type': 'dropbear',
+                'Port': '22',
+                'PasswordAuth': 'on',
+                'RootPasswordAuth': 'on',
+              },
+            },
+          }),
+        );
+      }
+      if (obj == 'uci' && method == 'get' && args['config'] == 'autoreboot') {
+        return jsonEncode(
+          ok({
+            'values': {
+              'cfg01': {
+                '.type': 'login',
+                'enable': '1',
+                'week': '0',
+                'hour': '4',
+                'minute': '30',
+              },
+            },
+          }),
+        );
+      }
+      return jsonEncode(ok({}));
+    },
+  );
+}
+
+void main() {
+  group('FormatUtils & Icons', () {
+    test('formats rates, bytes, uptime, IPv4 and IP sorting', () {
+      expect(FormatUtils.formatRate(512), '512 B/s');
+      expect(FormatUtils.formatRate(1536), '1.5 KB/s');
+      expect(FormatUtils.formatRate(5 * 1024 * 1024), '5.00 MB/s');
+      expect(FormatUtils.formatBytes(1024 * 1024 * 256), '256 MB');
+      expect(FormatUtils.formatUptime(90061), '1 天 1 时 1 分');
+      expect(FormatUtils.compareIp('10.0.0.2', '10.0.0.10'), lessThan(0));
+      expect(FormatUtils.isPublicIpv4('203.0.113.55'), isTrue);
+      expect(FormatUtils.isPublicIpv4('10.0.0.1'), isFalse);
+      expect(
+        FormatUtils.describeNat(const NatInfo(type: 'open')).label,
+        '公网直连',
+      );
+      expect(
+        FormatUtils.computeCpuPercent(
+          const CpuTicks(total: 1000, idle: 900),
+          const CpuTicks(total: 1200, idle: 1050),
+        ),
+        closeTo(25.0, 0.01),
+      );
+    });
+
+    test('all custom AppIcons paths parse cleanly', () {
+      const glyphs = [
+        AppIcons.dashboard,
+        AppIcons.devices,
+        AppIcons.apps,
+        AppIcons.refresh,
+        AppIcons.settings,
+        AppIcons.openclash,
+        AppIcons.plus,
+        AppIcons.palette,
+        AppIcons.wifi,
+        AppIcons.shield,
+        AppIcons.globe,
+      ];
+      for (final g in glyphs) {
+        for (final shape in g.shapes) {
+          expect(shape.path, isNotNull);
+        }
+      }
+    });
+  });
+
+  group('UbusClient JSON-RPC 2.0 & Bug Fixes', () {
+    test(
+      'matches live wireless clients even when network.wireless ACL is denied, and parses interfaces, UPnP UCI & OpenClash',
+      () async {
+        final client = _buildMockClient(
+          expireOnce: true,
+          denyWirelessStatus: true,
+        );
+        await client.login(
+          baseUrl: '10.0.0.1',
+          username: 'root',
+          password: 'secret',
+        );
+        final snap = await client.fetchSnapshot(includeHistory: true);
+        expect(snap.radios.length, 3);
+
+        // Even with network.wireless returning status 6, every radio gets real client count!
+        final wifi = await client.fetchWifiConfigs(snap.radios);
+        expect(wifi.length, 3);
+        final bySsid = {for (final w in wifi) w.ssid: w};
+        expect(bySsid['814-5G']!.liveClients, 6);
+        expect(bySsid['814-Gaming']!.liveClients, 10);
+        expect(bySsid['814']!.liveClients, 2);
+
+        // Interfaces include UCI persistent config
+        final ifaces = await client.fetchNetworkInterfaces();
+        expect(ifaces.length, 2);
+        final ppope = ifaces.firstWhere((e) => e.name == 'ppope');
+        expect(ppope.uci?.username, 'broadband01');
+        expect(ppope.uci?.mtu, '1492');
+
+        // UPnP UCI backend config + ACL rules
+        final upnpCfg = await client.fetchUpnpConfig();
+        expect(upnpCfg.enabled, isTrue);
+        expect(upnpCfg.externalIface, 'ppope');
+        expect(upnpCfg.download, 2048);
+        expect(upnpCfg.permRules.single.comment, 'Allow LAN');
+
+        // OpenClash summary
+        final oc = await client.fetchOpenClashSummary(null);
+        expect(oc.installed, isTrue);
+        expect(oc.running, isTrue);
+        expect(oc.metaCore, isTrue);
+        expect(oc.dashboardPort, '9090');
+      },
+    );
+
+    test('RouterStore sorts clients by rate, traffic, active, name, IP', () async {
+      final store = RouterStore(
+        client: _buildMockClient(),
+        prefs: PrefsStore.inMemory(),
+      );
+      await store.init();
+      await store.login(
+        baseUrl: 'http://10.0.0.1',
+        user: 'root',
+        password: 'secret',
+        remember: false,
+      );
+      store.stopPolling();
+
+      // By rate desc: iPhone (1.74 MB/s) > Alpha-MacBook (150 KB/s)
+      final byRate = store.buildClientItems(
+        online: true,
+        sortBy: ClientSortMode.rate,
+        descending: true,
+      );
+      expect(byRate.first.client.name, 'iPhone 16 Pro');
+
+      // By 7d traffic desc: Alpha-MacBook (8.9 GB) > iPhone (5.3 GB)
+      final byTraffic7d = store.buildClientItems(
+        online: true,
+        sortBy: ClientSortMode.traffic,
+        descending: true,
+        todayPeriod: false,
+      );
+      expect(byTraffic7d.first.client.name, 'Alpha-MacBook');
+
+      // By active (conns) desc: Alpha-MacBook (88) > iPhone (34)
+      final byActive = store.buildClientItems(
+        online: true,
+        sortBy: ClientSortMode.active,
+        descending: true,
+      );
+      expect(byActive.first.client.name, 'Alpha-MacBook');
+
+      // By name: Alpha-MacBook < iPhone 16 Pro
+      final byName = store.buildClientItems(
+        online: true,
+        sortBy: ClientSortMode.name,
+        descending: true,
+      );
+      expect(byName.first.client.name, 'Alpha-MacBook');
+
+      // By IP: 10.0.0.12 < 10.0.0.101
+      final byIp = store.buildClientItems(
+        online: true,
+        sortBy: ClientSortMode.ip,
+        descending: true,
+      );
+      expect(byIp.first.client.ip, '10.0.0.12');
+
+      // Dashboard card add / remove / reorder persistence
+      expect(store.dashboardCards, DashboardCardId.defaultOrder);
+      expect(store.dashboardCards, contains(DashboardCardId.ports));
+      expect(
+        store.availableDashboardCards,
+        contains(DashboardCardId.openclash),
+      );
+      await store.addDashboardCard(DashboardCardId.openclash);
+      expect(store.dashboardCards, contains(DashboardCardId.openclash));
+      await store.moveDashboardCard(
+        DashboardCardId.openclash,
+        DashboardCardId.hero,
+      );
+      expect(store.dashboardCards.first, DashboardCardId.openclash);
+      await store.removeDashboardCard(DashboardCardId.openclash);
+      expect(store.dashboardCards, isNot(contains(DashboardCardId.openclash)));
+      await store.resetDashboardCards();
+      expect(store.dashboardCards, DashboardCardId.defaultOrder);
+
+      store.dispose();
+    });
+
+    test('blocks login and probeLogin when router does not have MaoFan installed', () async {
+      final noMaoFanClient = UbusClient(
+        postOverride: (uri, body) async {
+          final req = jsonDecode(body) as Map<String, dynamic>;
+          final params = req['params'] as List<dynamic>;
+          final obj = params[1] as String;
+          final method = params[2] as String;
+          final id = req['id'];
+          if (obj == 'session' && method == 'login') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [0, {'ubus_rpc_session': 'sid-plain-openwrt'}],
+            });
+          }
+          if (obj == 'maofan') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [4], // Object not found
+            });
+          }
+          return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [0, {}]});
+        },
+      );
+      final store = RouterStore(
+        client: noMaoFanClient,
+        prefs: PrefsStore.inMemory(),
+      );
+      await store.init();
+      final res = await store.login(
+        baseUrl: 'http://10.0.0.1',
+        user: 'root',
+        password: 'secret',
+        remember: false,
+      );
+      expect(res.ok, isFalse);
+      expect(res.message, contains('MaoFan'));
+      expect(store.loggedIn, isFalse);
+      store.dispose();
+    });
+
+    test('detects APK backend, parses APK JSON packages, wireless iwinfo caps & Samba4 shares', () async {
+      final client = UbusClient(
+        postOverride: (uri, body) async {
+          final req = jsonDecode(body) as Map<String, dynamic>;
+          final params = req['params'] as List<dynamic>;
+          final obj = params[1] as String;
+          final method = params[2] as String;
+          final args = params.length >= 4 && params[3] is Map
+              ? Map<String, dynamic>.from(params[3] as Map)
+              : const <String, dynamic>{};
+          final id = req['id'];
+          Map<String, dynamic> ok(Object payload) => {
+            'jsonrpc': '2.0',
+            'id': id,
+            'result': [0, payload],
+          };
+          if (obj == 'session' && method == 'login') {
+            return jsonEncode(ok({'ubus_rpc_session': 'sid-apk'}));
+          }
+          if (obj == 'luci' && method == 'getFeatures') {
+            return jsonEncode(ok({'apk': true}));
+          }
+          if (obj == 'file' && method == 'exec') {
+            final execArgs = asList(args['params']);
+            final sub = execArgs.isNotEmpty ? execArgs.first.toString() : '';
+            if (sub == 'list-installed') {
+              return jsonEncode(
+                ok({
+                  'code': 0,
+                  'stdout': jsonEncode([
+                    {
+                      'name': 'luci-app-openclash',
+                      'version': '0.46.086-r1',
+                      'description': 'Clash Client For OpenWrt',
+                      'installed-size': 4200000,
+                    },
+                  ]),
+                  'stderr': '',
+                }),
+              );
+            }
+            if (sub == 'list-available') {
+              return jsonEncode(
+                ok({
+                  'code': 0,
+                  'stdout': jsonEncode([
+                    {
+                      'name': 'luci-app-openclash',
+                      'version': '0.46.090-r1',
+                      'description': 'Clash Client For OpenWrt',
+                      'file-size': 4300000,
+                    },
+                    {
+                      'name': 'htop',
+                      'version': '3.3.0-r1',
+                      'description': 'Interactive process viewer',
+                      'file-size': 160000,
+                    },
+                  ]),
+                  'stderr': '',
+                }),
+              );
+            }
+          }
+          if (obj == 'iwinfo' && method == 'info') {
+            return jsonEncode(
+              ok({
+                'country': 'CN',
+                'htmodes': ['HE20', 'HE40', 'HE80'],
+              }),
+            );
+          }
+          if (obj == 'iwinfo' && method == 'freqlist') {
+            return jsonEncode(
+              ok({
+                'results': [
+                  {'channel': 36, 'mhz': 5180, 'restricted': false},
+                  {'channel': 149, 'mhz': 5745, 'restricted': false},
+                ],
+              }),
+            );
+          }
+          if (obj == 'iwinfo' && method == 'txpowerlist') {
+            return jsonEncode(
+              ok({
+                'results': [
+                  {'dbm': 20, 'mw': 100},
+                  {'dbm': 23, 'mw': 199},
+                ],
+              }),
+            );
+          }
+          if (obj == 'iwinfo' && method == 'countrylist') {
+            return jsonEncode(
+              ok({
+                'results': [
+                  {'code': 'CN', 'country': 'China'},
+                  {'code': 'US', 'country': 'United States'},
+                ],
+              }),
+            );
+          }
+          return jsonEncode(ok({}));
+        },
+      );
+      await client.login(baseUrl: '10.0.0.1', username: 'root', password: 'pw');
+      final pkgs = await client.fetchRouterPackages();
+      expect(pkgs.backend, PackageBackend.apk);
+      expect(pkgs.packages.length, 2);
+      final ocPkg = pkgs.packages.firstWhere((p) => p.name == 'luci-app-openclash');
+      expect(ocPkg.installed, isTrue);
+      expect(ocPkg.upgradable, isTrue);
+      expect(ocPkg.availableVersion, '0.46.090-r1');
+
+      final caps = await client.fetchWirelessCapabilities('phy0-ap0');
+      expect(caps.htmodes, ['HE20', 'HE40', 'HE80']);
+      expect(caps.channels.map((f) => f.channel), [36, 149]);
+      expect(caps.txpowers.map((t) => t.dbm), [20, 23]);
+      client.dispose();
+    });
+
+    test('distinguishes persistent -32002 rpcd ACL denial from expired login session', () async {
+      var loginCalls = 0;
+      final client = UbusClient(
+        postOverride: (uri, body) async {
+          final req = jsonDecode(body) as Map<String, dynamic>;
+          final params = req['params'] as List<dynamic>;
+          final obj = params[1] as String;
+          final method = params[2] as String;
+          final id = req['id'];
+          if (obj == 'session' && method == 'login') {
+            loginCalls++;
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [0, {'ubus_rpc_session': 'sid-$loginCalls'}],
+            });
+          }
+          if (obj == 'uci' && method == 'set') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'error': {'code': -32002, 'message': 'Access denied'},
+            });
+          }
+          return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [0, {}]});
+        },
+      );
+      await client.login(baseUrl: '10.0.0.1', username: 'root', password: 'pw');
+      expect(loginCalls, 1);
+      await expectLater(
+        client.call('uci', 'set', {'config': 'openclash', 'section': 'config', 'values': {'enable': '1'}}),
+        throwsA(
+          isA<UbusException>()
+              .having((e) => e.accessDenied, 'accessDenied', isTrue)
+              .having((e) => e.authError, 'authError', isFalse)
+              .having((e) => e.message, 'message', isNot(contains('登录会话已失效'))),
+        ),
+      );
+      expect(loginCalls, 2); // Transparently tried re-login once before declaring ACL denial
+      client.dispose();
+    });
+  });
+
+  group('Prism UI Widget & Interaction Smoke Tests', () {
+    Future<void> settle(WidgetTester tester) async {
+      for (var i = 0; i < 11; i++) {
+        await tester.pump(const Duration(milliseconds: 65));
+      }
+    }
+
+    testWidgets(
+      'renders 4-tab MyWRT shell, Router Switcher, App Settings, Config pages, Sheets & Stats without overflow',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final store = RouterStore(
+          client: _buildMockClient(),
+          prefs: PrefsStore.inMemory(),
+        );
+        await store.init();
+
+        await tester.pumpWidget(MaofanRouterApp(store: store));
+        await settle(tester);
+        expect(find.text('MyWRT'), findsOneWidget);
+        expect(find.text('连接'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        final res = await store.login(
+          baseUrl: 'http://10.0.0.1',
+          user: 'root',
+          password: 'secret',
+          remember: false,
+        );
+        expect(res.ok, isTrue);
+        store.stopPolling();
+
+        for (final scale in const [1.0, 1.5]) {
+          await tester.pumpWidget(
+            MediaQuery(
+              data: MediaQueryData(textScaler: TextScaler.linear(scale)),
+              child: MaofanRouterApp(store: store),
+            ),
+          );
+          await settle(tester);
+
+          expect(find.text('OpenWrt Reference Router'), findsOneWidget);
+          expect(find.text('网络流量'), findsOneWidget);
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'Dashboard error at scale=$scale',
+          );
+
+          // Switch across all 4 tabs (主页, 终端, 应用, 配置)
+          for (final tabIndex in const [1, 2, 3, 0]) {
+            tester
+                .widget<ui.NavigationDock>(find.byType(ui.NavigationDock))
+                .onSelected(tabIndex);
+            store.stopPolling();
+            await settle(tester);
+            expect(
+              tester.takeException(),
+              isNull,
+              reason: 'Tab error at scale=$scale tab=$tabIndex',
+            );
+          }
+        }
+
+        // Open top-right App Settings page & verify version + pure App settings
+        await tester.tap(find.byTooltip('应用设置'));
+        await settle(tester);
+        expect(find.text('应用设置'), findsOneWidget);
+        expect(find.text('液态玻璃'), findsOneWidget);
+        expect(
+          find.textContaining('MyWRT v${PrefsStore.fallbackVersionName}'),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.byTooltip('返回'));
+        await settle(tester);
+        expect(tester.takeException(), isNull);
+
+        // Reset to 1.0x textScale and verify interactive secondary pages & bottom sheets
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(textScaler: TextScaler.noScaling),
+            child: MaofanRouterApp(store: store),
+          ),
+        );
+        await settle(tester);
+
+        // Open Home top-left Router Switcher bottom sheet & verify profile add editor
+        await tester.tap(find.text(store.activeRouterDisplayName).first);
+        await settle(tester);
+        expect(find.text('路由器列表'), findsOneWidget);
+        await tester.tap(find.byTooltip('添加路由器'));
+        await settle(tester);
+        expect(find.text('测试连接'), findsOneWidget);
+        Navigator.of(
+          tester.element(find.text('测试连接')),
+          rootNavigator: true,
+        ).pop();
+        await settle(tester);
+        expect(tester.takeException(), isNull);
+
+        // Verify FlClash Dashboard Edit Mode + Add Card floating sheet (with OpenClash available)
+        await tester.tap(find.byTooltip('更多'));
+        await settle(tester);
+        expect(find.text('编辑卡片'), findsOneWidget);
+        await tester.tap(find.text('编辑卡片'));
+        await settle(tester);
+        expect(find.text('编辑主页'), findsOneWidget);
+        expect(find.byTooltip('添加卡片'), findsOneWidget);
+        expect(find.byTooltip('完成编辑'), findsOneWidget);
+        await tester.tap(find.byTooltip('添加卡片'));
+        await settle(tester);
+        expect(find.text('OpenClash'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.byTooltip('关闭'));
+        await settle(tester);
+        await tester.tap(find.byTooltip('完成编辑'));
+        await settle(tester);
+        expect(tester.takeException(), isNull);
+
+        // Open Hardware & Ports sheet and verify red Reboot button + dialog
+        await tester.tap(find.text('OpenWrt Reference Router'));
+        await settle(tester);
+        expect(find.text('系统与加速'), findsOneWidget);
+        expect(find.text('重启'), findsOneWidget);
+        await tester.tap(find.text('重启'));
+        await settle(tester);
+        expect(find.text('确认重启路由器'), findsOneWidget);
+        await tester.tap(find.text('取消'));
+        await settle(tester);
+        await tester.tap(find.byTooltip('关闭'));
+        await settle(tester);
+        expect(tester.takeException(), isNull);
+
+        // Open Home Online Clients card -> verify back returns to Home
+        await tester.tap(find.text('在线终端'));
+        await tester.pump(const Duration(milliseconds: 300));
+        await settle(tester);
+        expect(find.byTooltip('返回'), findsOneWidget);
+        expect(tester.takeException(), isNull, reason: 'ClientsPage failed');
+        await tester.tap(find.byTooltip('返回'));
+        await settle(tester);
+        expect(find.text('网络流量'), findsOneWidget);
+        expect(tester.takeException(), isNull, reason: 'Back from ClientsPage failed');
+
+        // Open Wireless card -> verify it opens as a Bottom Sheet
+        await tester.tap(find.text('无线网络'));
+        await settle(tester);
+        expect(find.text('814-5G'), findsOneWidget);
+        expect(find.byTooltip('关闭'), findsOneWidget);
+        await tester.tap(find.byTooltip('关闭'));
+        await settle(tester);
+        expect(tester.takeException(), isNull, reason: 'WirelessSheet failed');
+
+        // Open NAT / UPnP NestedPagedSheet & navigate into UPnP backend settings
+        await tester.scrollUntilVisible(
+          find.text('NAT / UPnP'),
+          160,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.tap(find.text('NAT / UPnP'));
+        await settle(tester);
+        expect(find.text('UPnP 后台设置'), findsOneWidget);
+        expect(find.text('访问控制规则 (ACL)'), findsOneWidget);
+        Navigator.of(
+          tester.element(find.text('UPnP 后台设置')),
+          rootNavigator: true,
+        ).pop();
+        await settle(tester);
+        expect(tester.takeException(), isNull, reason: 'NatUpnpSheet failed');
+
+        // Open System Load card -> verify 4 native OpenWrt Realtime Stats panels
+        await tester.scrollUntilVisible(
+          find.text('系统负载'),
+          180,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.tap(find.text('系统负载'));
+        await tester.pump(const Duration(milliseconds: 300));
+        await settle(tester);
+        expect(find.text('实时信息'), findsOneWidget);
+        expect(find.textContaining('1. 系统负载'), findsOneWidget);
+        expect(find.textContaining('2. 接口流量'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.textContaining('3. 无线'),
+          180,
+          scrollable: find.byType(Scrollable).last,
+        );
+        expect(find.textContaining('3. 无线'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.textContaining('4. 连接'),
+          180,
+          scrollable: find.byType(Scrollable).last,
+        );
+        expect(find.textContaining('4. 连接'), findsOneWidget);
+        expect(tester.takeException(), isNull, reason: 'RealtimeStatsPage failed');
+        await tester.tap(find.byTooltip('返回'));
+        await settle(tester);
+        expect(tester.takeException(), isNull, reason: 'Back from RealtimeStatsPage failed');
+
+        // Jump to Apps tab (2): verify SSH + OpenClash 2-pill versions + Network Share + Packages `+`
+        tester
+            .widget<ui.NavigationDock>(find.byType(ui.NavigationDock))
+            .onSelected(2);
+        store.stopPolling();
+        await settle(tester);
+        expect(find.text('SSH 命令行'), findsOneWidget);
+        expect(find.text('网络共享'), findsOneWidget);
+        expect(find.text('Samba4'), findsOneWidget);
+        expect(find.text('Meta'), findsNothing);
+        expect(find.textContaining('内核 '), findsOneWidget);
+        expect(find.textContaining('插件 '), findsOneWidget);
+        expect(tester.takeException(), isNull, reason: 'Apps tab initial failed');
+        // Open Network Share page & return
+        await tester.tap(find.text('管理共享'));
+        await settle(tester);
+        expect(find.text('SMB 文件共享'), findsOneWidget);
+        expect(find.text('NAS'), findsOneWidget);
+        expect(tester.takeException(), isNull, reason: 'NetworkSharePage failed');
+        await tester.tap(find.byTooltip('返回'));
+        await settle(tester);
+        expect(tester.takeException(), isNull, reason: 'Back from NetworkSharePage failed');
+        await tester.tap(find.byTooltip('更多'));
+        await settle(tester);
+        expect(find.text('启动 OpenClash'), findsNothing);
+        expect(find.text('重启 OpenClash'), findsNothing);
+        await tester.tapAt(const Offset(10, 400));
+        await settle(tester);
+        expect(tester.takeException(), isNull, reason: 'Apps menu close failed');
+        await tester.tap(find.byTooltip('软件包管理'));
+        await settle(tester);
+        expect(find.text('软件包管理'), findsOneWidget);
+        expect(find.text('更新列表'), findsOneWidget);
+        expect(tester.takeException(), isNull, reason: 'PackagesSheet failed');
+        await tester.tap(find.byTooltip('关闭'));
+        await settle(tester);
+        expect(tester.takeException(), isNull, reason: 'PackagesSheet close failed');
+
+        // Jump to Config tab (3) & verify full-size secondary pages (Packages, Firewall, Reboot, System, Admin, Backup)
+        tester
+            .widget<ui.NavigationDock>(find.byType(ui.NavigationDock))
+            .onSelected(3);
+        store.stopPolling();
+        await settle(tester);
+        expect(tester.takeException(), isNull, reason: 'Pre-Config tab had error');
+        for (final rowLabel in const [
+          '网络接口',
+          '无线网络',
+          '防火墙',
+          'UPnP 与 NAT',
+          '软件包',
+          '定时重启',
+          '系统',
+          '管理权',
+          '备份与更新',
+          '系统服务',
+          '系统日志',
+          'MaoFan 面板配置',
+          '实时系统信息',
+        ]) {
+          await tester.scrollUntilVisible(
+            find.text(rowLabel),
+            160,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.tap(find.text(rowLabel));
+          await settle(tester);
+          expect(find.byTooltip('返回'), findsOneWidget);
+          final pageErr = tester.takeException();
+          expect(
+            pageErr,
+            isNull,
+            reason: 'Config page $rowLabel failed: $pageErr',
+          );
+          await tester.tap(find.byTooltip('返回'));
+          await settle(tester);
+        }
+
+        // Verify Clients Category Filter & Grouping + Detail Sheet capsule
+        tester
+            .widget<ui.NavigationDock>(find.byType(ui.NavigationDock))
+            .onSelected(1);
+        store.stopPolling();
+        await settle(tester);
+        expect(find.text('分组'), findsOneWidget);
+        expect(find.text('手机 1'), findsOneWidget);
+        expect(find.text('笔记本 1'), findsOneWidget);
+        // Filter by phone category -> hides laptop, keeps iPhone
+        await tester.tap(find.text('手机 1'));
+        await settle(tester);
+        expect(find.text('iPhone 16 Pro'), findsOneWidget);
+        expect(find.text('Alpha-MacBook'), findsNothing);
+        // Clear category filter & toggle grouped-by-category display
+        await tester.tap(find.text('全部 2'));
+        await settle(tester);
+        await tester.tap(find.text('分组'));
+        await settle(tester);
+        expect(find.text('手机'), findsOneWidget);
+        expect(find.text('笔记本'), findsOneWidget);
+        expect(find.text('iPhone 16 Pro'), findsOneWidget);
+        expect(find.text('Alpha-MacBook'), findsOneWidget);
+        await tester.tap(find.text('分组'));
+        await settle(tester);
+
+        await tester.tap(find.text('iPhone 16 Pro').first);
+        await settle(tester);
+        expect(find.byTooltip('编辑名称、接入方式与图标'), findsOneWidget);
+        expect(find.byTooltip('更多'), findsWidgets);
+        final sheetCapsule = find.ancestor(
+          of: find.byTooltip('编辑名称、接入方式与图标'),
+          matching: find.byType(ui.TonalButtonGroup),
+        );
+        expect(sheetCapsule, findsOneWidget);
+        expect(
+          find.descendant(of: sheetCapsule, matching: find.byTooltip('更多')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byTooltip('关闭'));
+        await settle(tester);
+        expect(tester.takeException(), isNull);
+
+        // Verify switchRouterProfile keeps current session if unreachable
+        final failSwitch = await store.switchRouterProfile(
+          const RouterProfile(
+            id: 'bad_router',
+            name: 'Unreachable',
+            host: '192.0.2.1',
+          ),
+        );
+        expect(failSwitch.ok, isFalse);
+        expect(store.loggedIn, isTrue);
+
+        // Verify seamless switch to a second reachable router without logout
+        final okSwitch = await store.switchRouterProfile(
+          const RouterProfile(
+            id: 'router_two',
+            name: '客厅路由',
+            host: '10.0.0.2',
+            port: 443,
+            useHttps: true,
+            sshPort: 2222,
+            logoKey: 'wifi',
+            colorArgb: 0xFF10B981,
+            password: 'secret',
+          ),
+        );
+        store.stopPolling();
+        expect(okSwitch.ok, isTrue);
+        expect(store.loggedIn, isTrue);
+        expect(store.activeRouterDisplayName, '客厅路由');
+
+        // Verify Apps tab hides OpenClash when not installed on router
+        final storeNoOc = RouterStore(
+          client: UbusClient(
+            postOverride: (uri, body) async {
+              final req = jsonDecode(body) as Map<String, dynamic>;
+              final params = req['params'] as List<dynamic>;
+              final obj = params[1] as String;
+              final method = params[2] as String;
+              final id = req['id'];
+              Map<String, dynamic> ok(Object payload) => {
+                'jsonrpc': '2.0',
+                'id': id,
+                'result': [0, payload],
+              };
+              if (obj == 'session' && method == 'login') {
+                return jsonEncode(ok({'ubus_rpc_session': 'sid-nooc'}));
+              }
+              if (obj == 'rc' && method == 'list') {
+                return jsonEncode(
+                  ok({'dnsmasq': {'enabled': true, 'running': true, 'start': 19}}),
+                );
+              }
+              if (obj == 'maofan' && method == 'snapshot') {
+                return jsonEncode(
+                  ok({'time': 1765018800, 'uptime': 100, 'board': {'model': 'Minimal'}}),
+                );
+              }
+              return jsonEncode(ok({}));
+            },
+          ),
+          prefs: PrefsStore.inMemory(),
+        );
+        await storeNoOc.login(
+          baseUrl: 'http://10.0.0.1',
+          user: 'root',
+          password: 'secret',
+          remember: false,
+        );
+        storeNoOc.stopPolling();
+        await storeNoOc.refreshApps();
+        expect(storeNoOc.openClash.installed, isFalse);
+        await tester.pumpWidget(MaofanRouterApp(store: storeNoOc));
+        await settle(tester);
+        tester
+            .widget<ui.NavigationDock>(find.byType(ui.NavigationDock))
+            .onSelected(2);
+        storeNoOc.stopPolling();
+        await settle(tester);
+        expect(find.text('SSH 命令行'), findsOneWidget);
+        expect(find.text('OpenClash'), findsNothing);
+        storeNoOc.dispose();
+
+        store.dispose();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
+
+    testWidgets(
+      'auto-login restores cached Home & Apps instantly without flashing LoginView, and Home OpenClash card renders Proxy IP & Restart Core',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        // 1. First session: login with remember=true and populate Home + Apps + Proxy IP cache.
+        final sharedPrefs = PrefsStore.inMemory();
+        final store1 = RouterStore(
+          client: _buildMockClient(),
+          prefs: sharedPrefs,
+          proxyIpFetcher: () async => const ProxyOutboundIpInfo(
+            ip: '103.21.244.10',
+            countryCode: 'SG',
+            country: 'Singapore',
+            org: 'Cloudflare',
+          ),
+        );
+        await store1.init();
+        await store1.addDashboardCard(DashboardCardId.openclash);
+        final res = await store1.login(
+          baseUrl: 'http://10.0.0.1',
+          user: 'root',
+          password: 'secret',
+          remember: true,
+        );
+        expect(res.ok, isTrue);
+        store1.stopPolling();
+        await store1.refreshApps();
+        await store1.refreshProxyOutboundIp(force: true);
+        expect(store1.openClash.installed, isTrue);
+        expect(store1.networkShare.installed, isTrue);
+        expect(store1.proxyOutboundIp?.ip, '103.21.244.10');
+        store1.dispose();
+
+        // 2. Second launch with a delayed network: must enter RouterShell
+        // IMMEDIATELY (zero LoginView flash!) with remembered Home + Apps + Proxy IP!
+        final slowLogin = Completer<void>();
+        final delayedClient = UbusClient(
+          postOverride: (uri, body) async {
+            await slowLogin.future;
+            final req = jsonDecode(body) as Map<String, dynamic>;
+            final id = req['id'];
+            final params = req['params'] as List<dynamic>;
+            if (params[1] == 'session' && params[2] == 'login') {
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': id,
+                'result': [0, {'ubus_rpc_session': 'sid-warm'}],
+              });
+            }
+            if (params[1] == 'maofan' && params[2] == 'snapshot') {
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': id,
+                'result': [0, _sampleSnapshotJson()],
+              });
+            }
+            return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [0, {}]});
+          },
+        );
+
+        final store2 = RouterStore(
+          client: delayedClient,
+          prefs: sharedPrefs,
+        );
+        await store2.init();
+        expect(store2.loggedIn, isTrue);
+        expect(store2.snapshot, isNotNull);
+        expect(store2.openClash.installed, isTrue);
+        expect(store2.networkShare.installed, isTrue);
+        expect(store2.proxyOutboundIp?.ip, '103.21.244.10');
+
+        await tester.pumpWidget(MaofanRouterApp(store: store2));
+        await settle(tester);
+
+        // Must NOT show LoginView ("连接中..." / "连接")!
+        expect(find.text('连接中...'), findsNothing);
+        expect(find.text('OpenWrt Reference Router'), findsOneWidget);
+
+        // Scroll to Home OpenClash card and verify Proxy IP + Restart Core + Control Panel!
+        await tester.scrollUntilVisible(
+          find.text('重启内核'),
+          240,
+          scrollable: find.byType(Scrollable).first,
+        );
+        expect(find.text('OpenClash'), findsOneWidget);
+        expect(find.text('SG'), findsOneWidget);
+        expect(find.text('103.21.244.10'), findsOneWidget);
+        expect(find.text('重启内核'), findsOneWidget);
+        expect(find.text('控制面板'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Switch to Apps tab BEFORE network completes: cached OpenClash & 网络共享 appear immediately!
+        tester
+            .widget<ui.NavigationDock>(find.byType(ui.NavigationDock))
+            .onSelected(2);
+        await settle(tester);
+        expect(find.text('OpenClash'), findsAtLeastNWidgets(1));
+        expect(find.text('网络共享'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        slowLogin.complete();
+        await settle(tester);
+        store2.stopPolling();
+        store2.dispose();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
+
+    test('Security utils SHA-256 & TOFU TLS policy verify pins accurately', () {
+      // RFC 6234 test vector for "abc"
+      expect(
+        sha256Hex(utf8.encode('abc')),
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      );
+      expect(
+        sha256Hex(const []),
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      );
+
+      String? pinned;
+      final fp1 = sha256Hex([1, 2, 3]);
+      final fp2 = sha256Hex([9, 9, 9]);
+      final policy = TofuTlsPolicy(onPinFingerprint: (fp) => pinned = fp);
+      expect(policy.verifyFingerprint(fp1), isTrue);
+      expect(pinned, fp1);
+      expect(policy.pinnedSha256, fp1);
+      // Same cert passes
+      expect(policy.verifyFingerprint(fp1), isTrue);
+      // Changed cert fails & records mismatch
+      expect(policy.verifyFingerprint(fp2), isFalse);
+      expect(policy.lastMismatchSha256, fp2);
+      // Reset pin allows re-pinning
+      policy.updatePin('');
+      expect(policy.verifyFingerprint(fp2), isTrue);
+    });
+
+    test('IPv6 RouterProfile formats normalizedBaseUrl, displayAddress & sshHost cleanly', () {
+      const p1 = RouterProfile(
+        id: 'ipv6-1',
+        name: 'Home IPv6',
+        host: 'fd00::1',
+        port: 8080,
+      );
+      expect(p1.sshHost, 'fd00::1');
+      expect(p1.normalizedBaseUrl, 'http://[fd00::1]:8080');
+      expect(p1.displayAddress, '[fd00::1]:8080');
+
+      const p2 = RouterProfile(
+        id: 'ipv6-2',
+        name: 'HTTPS IPv6',
+        host: '[2001:db8::1]:8443',
+        port: 443,
+        useHttps: true,
+      );
+      expect(p2.sshHost, '2001:db8::1');
+      expect(p2.effectivePort, 8443);
+      expect(p2.normalizedBaseUrl, 'https://[2001:db8::1]:8443');
+
+      final parsed = RouterProfile.parseAddressUrl('https://[2001:db8::9]:9443');
+      expect(parsed.host, '2001:db8::9');
+      expect(parsed.port, 9443);
+      expect(parsed.useHttps, isTrue);
+    });
+
+    test('Keystore secret stripping, corrupt profile isolation & forgetPassword wipe', () async {
+      final prefs = PrefsStore.inMemory();
+      // Seed one corrupt entry + one valid entry with legacy plaintext password
+      await prefs.setString(
+        'routerProfilesJson',
+        jsonEncode([
+          'not-a-map',
+          {'id': 123, 'host': null}, // empty cleanHost skipped safely
+          {
+            'id': 'p_good',
+            'name': 'Main',
+            'host': '10.0.0.1',
+            'port': '80', // string port tolerated by asInt
+            'username': 'root',
+            'password': '  lead-space-pwd  ',
+            'sshPrivateKey': 'PRIVATE-KEY-DATA',
+          },
+        ]),
+      );
+      await prefs.setString('activeProfileId', 'p_good');
+
+      final store = RouterStore(client: _buildMockClient(), prefs: prefs);
+      await store.init();
+      // Wait briefly for migration write
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(store.routerProfiles.length, 1);
+      expect(store.routerProfiles.first.id, 'p_good');
+      // Leading/trailing spaces in password preserved!
+      expect(store.routerProfiles.first.password, '  lead-space-pwd  ');
+      expect(store.routerProfiles.first.sshPrivateKey, 'PRIVATE-KEY-DATA');
+      // Plaintext JSON scrubbed of secrets; Keystore holds them!
+      final persistedJson = prefs.getString('routerProfilesJson');
+      expect(persistedJson.contains('lead-space-pwd'), isFalse);
+      expect(persistedJson.contains('PRIVATE-KEY-DATA'), isFalse);
+      expect(prefs.getSecret('profile_sec_p_good').contains('lead-space-pwd'), isTrue);
+
+      // logout(forgetPassword: true) wipes active profile password & disables remember
+      await store.logout(forgetPassword: true);
+      expect(store.rememberPassword, isFalse);
+      expect(store.savedPassword, isEmpty);
+      expect(store.activeProfile?.password, isEmpty);
+      expect(prefs.getString('password'), isEmpty);
+      expect(prefs.getSecret('fallback_password'), isEmpty);
+      expect(prefs.getSecret('profile_sec_p_good').contains('lead-space-pwd'), isFalse);
+      store.dispose();
+    });
+
+    test('MaoFan gate rejects empty {} payload & ubus code 3, and PackageBackend unknown refuses feed writes', () async {
+      expect(SnapshotResponse.isValidPayload(const {}), isFalse);
+      expect(SnapshotResponse.isValidPayload({'board': {'model': 'R1'}}), isTrue);
+
+      final emptyClient = UbusClient(
+        postOverride: (uri, body) async {
+          final req = jsonDecode(body) as Map<String, dynamic>;
+          final params = req['params'] as List<dynamic>;
+          final id = req['id'];
+          if (params[1] == 'session' && params[2] == 'login') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [0, {'ubus_rpc_session': 'sid-empty'}],
+            });
+          }
+          if (params[1] == 'maofan' && params[2] == 'snapshot') {
+            return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [0, {}]});
+          }
+          return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [0, {}]});
+        },
+      );
+      final storeEmpty = RouterStore(
+        client: emptyClient,
+        prefs: PrefsStore.inMemory(),
+      );
+      final resEmpty = await storeEmpty.login(
+        baseUrl: 'http://10.0.0.1',
+        user: 'root',
+        password: 'pw',
+        remember: false,
+      );
+      expect(resEmpty.ok, isFalse);
+      expect(resEmpty.message, contains('MaoFan'));
+      storeEmpty.dispose();
+
+      final code3Client = UbusClient(
+        postOverride: (uri, body) async {
+          final req = jsonDecode(body) as Map<String, dynamic>;
+          final params = req['params'] as List<dynamic>;
+          final id = req['id'];
+          if (params[1] == 'session' && params[2] == 'login') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [0, {'ubus_rpc_session': 'sid-c3'}],
+            });
+          }
+          if (params[1] == 'maofan' && params[2] == 'snapshot') {
+            return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [3]});
+          }
+          return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [0, {}]});
+        },
+      );
+      final storeC3 = RouterStore(
+        client: code3Client,
+        prefs: PrefsStore.inMemory(),
+      );
+      final resC3 = await storeC3.login(
+        baseUrl: 'http://10.0.0.1',
+        user: 'root',
+        password: 'pw',
+        remember: false,
+      );
+      expect(resC3.ok, isFalse);
+      expect(resC3.message, contains('MaoFan'));
+      storeC3.dispose();
+
+      // Unknown package backend refuses to overwrite /etc/apk/repositories
+      final unknownPkgClient = UbusClient(
+        postOverride: (uri, body) async {
+          final req = jsonDecode(body) as Map<String, dynamic>;
+          final params = req['params'] as List<dynamic>;
+          final id = req['id'];
+          if (params[1] == 'session' && params[2] == 'login') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [0, {'ubus_rpc_session': 'sid-pkg'}],
+            });
+          }
+          return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [4]});
+        },
+      );
+      await unknownPkgClient.login(
+        baseUrl: 'http://10.0.0.1',
+        username: 'root',
+        password: 'pw',
+      );
+      expect(
+        await unknownPkgClient.detectPackageBackend(),
+        PackageBackend.unknown,
+      );
+      await expectLater(
+        unknownPkgClient.savePackageFeeds(
+          PackageBackend.unknown,
+          distFeeds: '',
+          customFeeds: '',
+        ),
+        throwsA(isA<UbusException>()),
+      );
+      unknownPkgClient.dispose();
+    });
+
+    testWidgets(
+      'MaoFan 1.2.0 online updater works in MaofanSettingsPage (progress polling + pre-1.2.0 fallback)',
+      (tester) async {
+        expect(RouterStore.compareSemver('1.2.0', '1.1.0'), greaterThan(0));
+        expect(RouterStore.compareSemver('1.2.0', '1.2.0'), 0);
+        expect(RouterStore.compareSemver('1.1.9', '1.2.0'), lessThan(0));
+
+        var statusCalls = 0;
+        var upgradeStartedMirror = false;
+        var simulatePre120 = false;
+        var routerInstalledVersion = '1.1.0';
+
+        final mfClient = UbusClient(
+          postOverride: (uri, body) async {
+            final req = jsonDecode(body) as Map<String, dynamic>;
+            final params = req['params'] as List<dynamic>;
+            final obj = params[1] as String;
+            final method = params[2] as String;
+            final args = (params[3] as Map).cast<String, dynamic>();
+            final id = req['id'];
+            Map<String, dynamic> ok(Object payload) => {
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [0, payload],
+            };
+            if (obj == 'session' && method == 'login') {
+              return jsonEncode(ok({'ubus_rpc_session': 'sid-mf120'}));
+            }
+            if (obj == 'maofan' && method == 'snapshot') {
+              return jsonEncode(
+                ok({
+                  ..._sampleSnapshotJson(),
+                  'update': {
+                    'enabled': true,
+                    'version': routerInstalledVersion,
+                    'url': 'https://mao.fan/openwrt/theme/latest.json',
+                  },
+                }),
+              );
+            }
+            if (obj == 'maofan' && method == 'upgrade_start') {
+              if (simulatePre120) {
+                return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [3]});
+              }
+              upgradeStartedMirror = args['use_mirror'] == true;
+              routerInstalledVersion = '1.2.0';
+              return jsonEncode(
+                ok({
+                  'ok': true,
+                  'started': true,
+                  'running': true,
+                  'message': '开始下载 MaoFan 1.2.0',
+                }),
+              );
+            }
+            if (obj == 'maofan' && method == 'upgrade_status') {
+              if (simulatePre120) {
+                return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [3]});
+              }
+              statusCalls++;
+              if (statusCalls <= 1) {
+                return jsonEncode(ok({'ok': true, 'state': 'idle'}));
+              }
+              return jsonEncode(
+                ok({
+                  'ok': true,
+                  'state': 'done',
+                  'step': 5,
+                  'total': 5,
+                  'percent': 100,
+                  'version': '1.2.0',
+                  'message': '升级完成',
+                  'log': '[1/5] Downloading...\n[5/5] Reloading rpcd... Done',
+                }),
+              );
+            }
+            return jsonEncode(ok({}));
+          },
+        );
+
+        final store = RouterStore(
+          client: mfClient,
+          prefs: PrefsStore.inMemory(),
+        );
+        await store.init();
+        final loginRes = await store.login(
+          baseUrl: 'http://10.0.0.1',
+          user: 'root',
+          password: 'secret',
+          remember: false,
+        );
+        expect(loginRes.ok, isTrue);
+        store.stopPolling();
+        store.maofanInstalledVersion = '1.1.0';
+        store.maofanLatestRelease = const MaofanReleaseInfo(
+          version: '1.2.0',
+          date: '2026-12-07',
+          notes: ['新增 LuCI/uBus 在线一键升级'],
+          installCmd: MaofanReleaseInfo.defaultInstallCmd,
+        );
+
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final scheme = ui.ColorScheme.fromSeed(
+          seedColor: const Color(0xFF2F6BFF),
+          brightness: Brightness.light,
+        );
+        await tester.pumpWidget(
+          ui.PrismApp(
+            theme: ui.ThemeData(
+              colorScheme: scheme,
+              elevatedColorScheme: scheme.elevated,
+            ),
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: const [Locale('zh', 'CN')],
+            localizationsDelegates: const [
+              MaofanLocalizationsDelegate(),
+              GlobalWidgetsLocalizations.delegate,
+            ],
+            builder: (context, child) {
+              final size = MediaQuery.sizeOf(context);
+              return ui.ViewScope(
+                size: size,
+                isMobile: size.width < 700,
+                child: ui.KeyboardInsetHold(child: child!),
+              );
+            },
+            home: MaofanSettingsPage(store: store),
+          ),
+        );
+        await settle(tester);
+
+        expect(find.text('Web 登录壁纸'), findsOneWidget);
+        expect(find.text('无线状态查询方式 (Wi-Fi 7 兼容)'), findsOneWidget);
+
+        await tester.ensureVisible(find.text('MaoFan 在线更新'));
+        await settle(tester);
+        expect(find.text('MaoFan 在线更新'), findsOneWidget);
+        expect(find.text('当前 v1.1.0'), findsOneWidget);
+        expect(find.text('可更新 v1.2.0'), findsOneWidget);
+        expect(find.text('使用国内加速镜像'), findsOneWidget);
+
+        // Start online upgrade -> confirm dialog -> verify RPC & poll completion
+        await tester.ensureVisible(find.text('立即在线升级至 v1.2.0'));
+        await settle(tester);
+        await tester.tap(find.text('立即在线升级至 v1.2.0'));
+        await settle(tester);
+        await tester.tap(find.text('开始升级'));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(upgradeStartedMirror, isTrue);
+        // Advance past 900ms poll timer
+        await tester.pump(const Duration(milliseconds: 1100));
+        await settle(tester);
+        expect(find.text('升级完成'), findsAtLeastNWidgets(1));
+        expect(find.text('步骤 5/5 · 100%'), findsOneWidget);
+        expect(store.maofanInstalledVersion, '1.2.0');
+        expect(tester.takeException(), isNull);
+
+        // Also verify pre-1.2.0 ubus code 3 returns unsupported: true
+        simulatePre120 = true;
+        final preStatus = await store.fetchMaofanUpgradeStatus();
+        expect(preStatus.unsupported, isTrue);
+        final preStart = await store.startMaofanUpgrade();
+        expect(preStart.unsupported, isTrue);
+
+        store.dispose();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+      },
+    );
+
+    test(
+      'MaoFan 1.2.0 models, 15 device icons, custom_access, MLD guard, and hw_flows',
+      () async {
+        // 1. Hardware offload / SFE bypass acceleration detection
+        final hwFlowsOnly = FeatureItem.fromJson({
+          'enabled': false,
+          'label': '硬件加速',
+          'mode': 'sw',
+          'hw_flows': true,
+        }, '未开启加速');
+        expect(hwFlowsOnly.hwFlows, isTrue);
+        expect(hwFlowsOnly.hasBypassAccel, isTrue);
+
+        final sfeMode = FeatureItem.fromJson({
+          'enabled': true,
+          'label': 'SFE',
+          'mode': 'sfe',
+        }, '未开启加速');
+        expect(sfeMode.hasBypassAccel, isTrue);
+
+        final swOnly = FeatureItem.fromJson({
+          'enabled': true,
+          'label': '软件加速',
+          'mode': 'sw',
+          'hw_flows': false,
+        }, '未开启加速');
+        expect(swOnly.hasBypassAccel, isFalse);
+
+        // 2. ClientInfo custom_access & canKick safety for external AP/Mesh devices
+        final meshWifiClient = ClientInfo.fromJson({
+          'mac': 'aa:11:22:33:44:55',
+          'name': 'Tapo-Cam',
+          'hostname': 'Tapo-Cam',
+          'custom_access': '5g',
+          'access': 'Wi-Fi · 5 GHz',
+          'online': true,
+          'state': 'REACHABLE',
+        });
+        expect(meshWifiClient.customAccess, '5g');
+        expect(meshWifiClient.isWifi, isTrue);
+        expect(meshWifiClient.canKick, isFalse);
+        expect(FormatUtils.resolveDeviceIconKey(meshWifiClient), 'camera');
+
+        // 3. All 5 newly added MaoFan 1.2.0 device categories & icons
+        final samples = <String, String>{
+          'Win-Desktop-PC': 'desktop',
+          'Hikvision-IPC': 'camera',
+          'HP-Laser-1020': 'printer',
+          'Gree-Aircon': 'ac',
+          'Proxmox-Docker': 'docker',
+        };
+        final choiceKeys = FormatUtils.deviceIconChoices.map((e) => e.$1).toSet();
+        for (final entry in samples.entries) {
+          final c = ClientInfo.fromJson({
+            'mac': '00:11:22:33:44:55',
+            'name': entry.key,
+            'hostname': entry.key,
+            'online': true,
+            'state': 'REACHABLE',
+            'access': '有线',
+          });
+          expect(FormatUtils.resolveDeviceIconKey(c), entry.value);
+          expect(choiceKeys.contains(entry.value), isTrue);
+          expect(AppIcons.forDeviceCategory(entry.value), isNot(AppIcons.devices));
+        }
+
+        // 4. Official install commands never point to 404 mao.fan/install.sh
+        expect(MaofanReleaseInfo.defaultInstallCmd, contains('ghfast.top'));
+        expect(MaofanReleaseInfo.defaultInstallCmd, contains('install.sh'));
+        expect(
+          MaofanReleaseInfo.defaultInstallCmd,
+          isNot(contains('mao.fan/openwrt/theme/install.sh')),
+        );
+        expect(
+          MaofanReleaseInfo.directInstallCmd,
+          contains('raw.githubusercontent.com/huladabang/luci-theme-maofan'),
+        );
+
+        // 5. device_save forwards `access` & MLD Wi-Fi 7 skips direct iwinfo ubus
+        Map<String, dynamic>? savedDeviceParams;
+        var iwinfoCalled = false;
+        final mockClient = UbusClient(
+          postOverride: (_, body) async {
+            final req = jsonDecode(body) as Map<String, dynamic>;
+            final id = req['id'];
+            final p = req['params'] as List<dynamic>;
+            final obj = p[1] as String;
+            final method = p[2] as String;
+            final args = Map<String, dynamic>.from(p[3] as Map);
+            Map<String, dynamic> ok(Object payload) => {
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [0, payload],
+            };
+            if (obj == 'session' && method == 'login') {
+              return jsonEncode(ok({'ubus_rpc_session': 'sid-mld-test'}));
+            }
+            if (obj == 'iwinfo') {
+              iwinfoCalled = true;
+              throw StateError('iwinfo must not be called for Wi-Fi 7 MLD');
+            }
+            if (obj == 'maofan' && method == 'device_save') {
+              savedDeviceParams = args;
+              return jsonEncode(ok({'ok': true}));
+            }
+            return jsonEncode(ok({}));
+          },
+        );
+        await mockClient.login(
+          baseUrl: 'http://10.0.0.1',
+          username: 'root',
+          password: 'secret',
+        );
+        final saveRes = await mockClient.saveDevice(
+          mac: 'aa:11:22:33:44:55',
+          name: '客厅摄像头',
+          icon: 'camera',
+          access: '2.4g',
+        );
+        expect(saveRes.ok, isTrue);
+        expect(savedDeviceParams?['access'], '2.4g');
+        expect(savedDeviceParams?['icon'], 'camera');
+
+        expect(UbusClient.isMldWirelessDevice('mld-wifi0'), isTrue);
+        expect(UbusClient.isMldWirelessDevice('phy0-ap0'), isFalse);
+        final caps = await mockClient.fetchWirelessCapabilities('mld-wifi0');
+        expect(caps.loaded, isFalse);
+        expect(iwinfoCalled, isFalse);
+        expect(mockClient.detectedMldWifi, isTrue);
+        mockClient.dispose();
+      },
+    );
+
+    test(
+      'Performance & memory helpers: TabVisibilityListenable, decodeJsonSmart, buildClientItems cache & handleMemoryPressure',
+      () async {
+        // 1. TabVisibilityListenable suppresses offscreen notifications and flushes once when visible
+        final source = ValueNotifier<int>(0);
+        final activeTab = ValueNotifier<int>(0);
+        final gate = TabVisibilityListenable(
+          sources: [source],
+          activeTabListenable: activeTab,
+          tabIndex: 1,
+        );
+        var notifyCount = 0;
+        gate.addListener(() => notifyCount++);
+
+        // Offscreen (activeTab=0, tabIndex=1): multiple ticks cause zero notifications
+        expect(gate.isVisible, isFalse);
+        source.value = 1;
+        source.value = 2;
+        source.value = 3;
+        expect(notifyCount, 0);
+
+        // Switching to tab 1 flushes pending dirty state exactly once
+        activeTab.value = 1;
+        expect(gate.isVisible, isTrue);
+        expect(notifyCount, 1);
+
+        // While visible, updates pass through immediately
+        source.value = 4;
+        expect(notifyCount, 2);
+
+        // Switching away and back with no new updates does not trigger redundant notify
+        activeTab.value = 2;
+        expect(gate.isVisible, isFalse);
+        activeTab.value = 1;
+        expect(notifyCount, 2);
+
+        gate.dispose();
+        source.dispose();
+        activeTab.dispose();
+
+        // 2. decodeJsonSmart works for both small inline JSON and large isolate JSON (> 24 KB)
+        final small = await decodeJsonSmart('{"ok":true,"n":42}');
+        expect((small as Map)['n'], 42);
+
+        final bigItems = List.generate(
+          450,
+          (i) => {'id': i, 'name': 'package-entry-$i', 'desc': 'x' * 50},
+        );
+        final bigRaw = jsonEncode({'items': bigItems});
+        expect(bigRaw.length, greaterThanOrEqualTo(kIsolateJsonThreshold));
+        final decodedBig = await decodeJsonSmart(bigRaw);
+        expect(((decodedBig as Map)['items'] as List).length, 450);
+
+        // 3. RouterStore.buildClientItems memoizes per snapshot and handleMemoryPressure trims buffers
+        final store = RouterStore(
+          client: UbusClient(
+            postOverride: (_, _) async =>
+                jsonEncode({'jsonrpc': '2.0', 'id': 1, 'result': [0, {}]}),
+          ),
+          prefs: PrefsStore.inMemory(),
+        );
+        await store.init();
+        store.snapshot = SnapshotResponse.fromJson(_sampleSnapshotJson());
+        final first = store.buildClientItems(online: true);
+        final second = store.buildClientItems(online: true);
+        expect(identical(first, second), isTrue);
+
+        // Different sort mode computes a distinct cached entry
+        final byName = store.buildClientItems(
+          online: true,
+          sortBy: ClientSortMode.name,
+        );
+        expect(identical(first, byName), isFalse);
+
+        // Replacing snapshot invalidates the memoized list
+        store.snapshot = SnapshotResponse.fromJson(_sampleSnapshotJson());
+        final afterRefresh = store.buildClientItems(online: true);
+        expect(identical(first, afterRefresh), isFalse);
+
+        // handleMemoryPressure trims reconstructible secondary buffers
+        store.connections = const ConnectionsResponse(
+          time: 1,
+          summary: ConnectionsSummary(total: 1),
+        );
+        store.syslog = const [SyslogEntry(text: 'kern.info test')];
+        store.routerPackages = const [
+          RouterPackage(
+            name: 'luci-theme-maofan',
+            version: '1.2.0',
+            installed: true,
+          ),
+        ];
+        store.realtimeStats = const RealtimeStatsSnapshot(
+          loadPoints: [
+            RealtimeSeriesPoint(timestamp: 1, values: [0.1, 0.1, 0.1]),
+          ],
+        );
+        store.handleMemoryPressure();
+        expect(store.connections, isNull);
+        expect(store.syslog, isEmpty);
+        expect(store.routerPackages, isEmpty);
+        expect(store.realtimeStats.loadPoints, isEmpty);
+
+        store.dispose();
+      },
+    );
+
+    test(
+      'DemoRouterBackend, profile management (reorder/delete/reset), and DemoMihomoClient',
+      () async {
+        final store = RouterStore(
+          client: UbusClient(
+            postOverride: (_, _) async => jsonEncode({
+              'jsonrpc': '2.0',
+              'id': 1,
+              'result': [0, {}],
+            }),
+          ),
+          prefs: PrefsStore.inMemory(),
+        );
+        await store.init();
+        expect(store.routerProfiles.length, 1);
+
+        // 1. Add two demo routers, reorder, and delete the second one
+        final demo1 = await store.addDemoRouterProfile();
+        final demo2 = await store.addDemoRouterProfile();
+        expect(demo1.isDemo, isTrue);
+        expect(demo1.logoKey, 'flask');
+        expect(demo1.name, '测试路由器');
+        expect(demo2.name, '测试路由器 2');
+        expect(store.routerProfiles.length, 3);
+
+        // Move demo2 (index 2) to index 0
+        await store.reorderRouterProfiles(2, 0);
+        expect(store.routerProfiles.first.id, demo2.id);
+
+        final delDemo2 = await store.deleteRouterProfile(demo2.id);
+        expect(delDemo2.ok, isTrue);
+        expect(store.routerProfiles.length, 2);
+
+        // 2. Switch into Demo Router and verify full stateful simulation
+        final sw = await store.switchRouterProfile(demo1);
+        expect(sw.ok, isTrue);
+        expect(store.isDemoActive, isTrue);
+        expect(store.client.isDemo, isTrue);
+        expect(store.snapshot, isNotNull);
+        expect(store.snapshot!.clients.length, greaterThanOrEqualTo(8));
+        expect(store.snapshot!.radios.length, greaterThanOrEqualTo(2));
+
+        // Active demo profile cannot be deleted while active
+        final delActive = await store.deleteRouterProfile(demo1.id);
+        expect(delActive.ok, isFalse);
+
+        // Interactive mutation: toggle Wi-Fi off & verify persistence
+        await store.refreshNetwork();
+        expect(store.wifiConfigs.length, greaterThanOrEqualTo(2));
+        final firstWifi = store.wifiConfigs.firstWhere((w) => !w.disabled);
+        final tog = await store.toggleWifi(firstWifi, false);
+        expect(tog.ok, isTrue);
+        expect(
+          store.wifiConfigs
+              .firstWhere((w) => w.ifaceSection == firstWifi.ifaceSection)
+              .disabled,
+          isTrue,
+        );
+
+        // Interactive mutation: rename a client & change its icon category
+        final mac = store.snapshot!.clients.first.mac;
+        final devSave = await store.saveDeviceMeta(
+          mac: mac,
+          name: '客厅测试手机',
+          icon: 'phone',
+          access: 'wifi',
+        );
+        expect(devSave.ok, isTrue);
+        expect(
+          store.snapshot!.clients.firstWhere((c) => c.mac == mac).name,
+          '客厅测试手机',
+        );
+
+        // Interactive mutation: packages & MaoFan update check
+        await store.refreshPackages();
+        expect(store.routerPackages.length, greaterThanOrEqualTo(15));
+        final upd = await store.checkMaofanUpdate();
+        expect(upd.ok, isTrue);
+        expect(upd.hasUpdate, isTrue);
+
+        // Interactive OpenClash + DemoMihomoClient
+        await store.refreshApps();
+        expect(store.openClash.installed, isTrue);
+        expect(store.openClash.running, isTrue);
+        final oc = OpenClashController(store: store);
+        await oc.refreshAll();
+        expect(oc.mihomoConnected, isTrue);
+        expect(oc.proxies.containsKey('🚀 节点选择'), isTrue);
+        final selRes = await oc.selectProxy('🚀 节点选择', '🇯🇵 东京 BGP 01');
+        expect(selRes.ok, isTrue);
+        expect(oc.proxies['🚀 节点选择']?.now, '🇯🇵 东京 BGP 01');
+        final dnsRes = await oc.queryDns('example.com', 'A');
+        expect(dnsRes.answers, isNotEmpty);
+        oc.dispose();
+
+        // Interactive demo SSH shell
+        final demoBackend = store.activeDemoBackend!;
+        expect(demoBackend.runShellCommand('uname -a'), contains('MyWRT-Demo'));
+        expect(demoBackend.runShellCommand('help'), contains('uci show'));
+
+        // Reset demo state restores mutated Wi-Fi back to enabled
+        final resetRes = await store.resetDemoRouterState(demo1.id);
+        expect(resetRes.ok, isTrue);
+        await store.refreshNetwork();
+        expect(
+          store.wifiConfigs
+              .firstWhere((w) => w.ifaceSection == firstWifi.ifaceSection)
+              .disabled,
+          isFalse,
+        );
+
+        // Connection test on demo profile succeeds locally
+        final connTest = await store.testRouterProfile(demo1);
+        expect(connTest.allOk, isTrue);
+
+        store.dispose();
+      },
+    );
+
+    testWidgets(
+      'Router list fused management menu adds demo router and toggles manage mode',
+      (tester) async {
+        tester.view.physicalSize = const Size(430, 932);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final store = RouterStore(
+          client: UbusClient(
+            postOverride: (_, body) async {
+              final req = jsonDecode(body) as Map<String, dynamic>;
+              final params = req['params'] as List;
+              final obj = params[1].toString();
+              final method = params[2].toString();
+              if (obj == 'session' && method == 'login') {
+                return jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': req['id'],
+                  'result': [0, {'ubus_rpc_session': 'sid_manage_test'}],
+                });
+              }
+              if (obj == 'maofan' && method == 'snapshot') {
+                return jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': req['id'],
+                  'result': [0, _sampleSnapshotJson()],
+                });
+              }
+              return jsonEncode({
+                'jsonrpc': '2.0',
+                'id': req['id'],
+                'result': [0, {}],
+              });
+            },
+          ),
+          prefs: PrefsStore.inMemory(),
+        );
+        await store.init();
+        await store.login(
+          baseUrl: 'http://10.0.0.1',
+          user: 'root',
+          password: 'pw',
+          remember: true,
+        );
+        store.stopPolling();
+
+        await tester.pumpWidget(MaofanRouterApp(store: store));
+        await settle(tester);
+
+        // Open Router List sheet via top-left router pill
+        await tester.tap(find.text(store.activeRouterDisplayName).first);
+        await settle(tester);
+        expect(find.text('路由器列表'), findsOneWidget);
+
+        // Open fused management menu next to Add (+) and trigger Test Mode
+        await tester.tap(find.byTooltip('管理'));
+        await settle(tester);
+        expect(find.text('管理'), findsOneWidget);
+        expect(find.text('测试模式'), findsOneWidget);
+
+        await tester.tap(find.text('测试模式'));
+        await settle(tester);
+        expect(find.text('测试路由器'), findsOneWidget);
+        expect(find.text('测试'), findsOneWidget);
+
+        // Re-open menu and enter Management Mode (reorder + delete)
+        await tester.tap(find.byTooltip('管理'));
+        await settle(tester);
+        await tester.tap(find.text('管理'));
+        await settle(tester);
+        expect(find.text('管理路由器'), findsOneWidget);
+        expect(find.byTooltip('完成'), findsOneWidget);
+        expect(find.byTooltip('删除路由器'), findsOneWidget);
+
+        // Exit Management Mode back to normal Router List
+        await tester.tap(find.byTooltip('完成'));
+        await settle(tester);
+        expect(find.text('路由器列表'), findsOneWidget);
+
+        store.dispose();
+        await tester.pumpWidget(const SizedBox.shrink());
+        await settle(tester);
+      },
+    );
+  });
+}

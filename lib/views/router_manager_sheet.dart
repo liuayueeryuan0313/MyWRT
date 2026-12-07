@@ -1,0 +1,1102 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/icons/icons.dart' as ui;
+import 'package:prism_ui/prism_ui.dart' as ui;
+
+import '../data/models.dart';
+import '../data/router_store.dart';
+import '../data/ssh_service.dart';
+import '../ui/app_icons.dart';
+import '../ui/dashboard_chrome.dart';
+
+/// Opens FlClash-style elevated bottom sheet to switch between saved routers,
+/// edit credentials/SSH keys, test uBus/SSH connectivity, and add new routers
+/// without logging out of the currently connected router.
+Future<void> showRouterManagerSheet(BuildContext context, RouterStore store) {
+  dismissKeyboardFocus();
+  return ui.showSnapSheet<void>(
+    context,
+    builder: (_, _) => ui.NestedPagedSheet(
+      builder: (_) => _RouterListPage(store: store),
+    ),
+  );
+}
+
+class _RouterListPage extends StatefulWidget {
+  const _RouterListPage({required this.store});
+
+  final RouterStore store;
+
+  @override
+  State<_RouterListPage> createState() => _RouterListPageState();
+}
+
+class _RouterListPageState extends State<_RouterListPage> {
+  late final Listenable _listenable;
+  bool _managing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _listenable = Listenable.merge([
+      widget.store.profilesRevision,
+      widget.store.snapshotRevision,
+      widget.store.busyNotifier,
+    ]);
+  }
+
+  void _openEditor(BuildContext context, RouterProfile? initial) {
+    Navigator.of(context).push(
+      ui.PagedSheetRoute<void>(
+        builder: (_) => _RouterProfileEditorPage(
+          store: widget.store,
+          initial: initial,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _switchTo(BuildContext context, RouterProfile profile) async {
+    dismissKeyboardFocus();
+    final sheetNav = Navigator.of(context, rootNavigator: true);
+    final res = await widget.store.switchRouterProfile(profile);
+    if (!context.mounted) return;
+    if (res.ok) {
+      sheetNav.maybePop();
+    }
+    showActionToast(context, res);
+  }
+
+  Future<void> _addDemoRouter(BuildContext context) async {
+    dismissKeyboardFocus();
+    final demo = await widget.store.addDemoRouterProfile();
+    if (!context.mounted) return;
+    showToast(
+      context,
+      '已添加 ${demo.name}，点击即可切换体验全部模拟功能',
+      level: ui.BannerLevel.success,
+    );
+  }
+
+  Future<void> _deleteInManageMode(
+    BuildContext context,
+    RouterProfile profile,
+  ) async {
+    final store = widget.store;
+    if (store.routerProfiles.length <= 1) {
+      showToast(context, '至少需要保留一个路由器配置', level: ui.BannerLevel.info);
+      return;
+    }
+    if (profile.id == store.activeProfileId) {
+      showToast(context, '请先切换到其他路由器再删除当前项', level: ui.BannerLevel.info);
+      return;
+    }
+    final label = profile.name.trim().isNotEmpty
+        ? profile.name.trim()
+        : profile.displayAddress;
+    final confirmed = await showConfirmDialog(
+      context,
+      title: '删除路由器配置',
+      message: '确定移除 $label？',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (!confirmed || !context.mounted) return;
+    final res = await store.deleteRouterProfile(profile.id);
+    if (!context.mounted) return;
+    showActionToast(context, res);
+  }
+
+  String _hostnameFor(RouterProfile profile, String activeId) {
+    final store = widget.store;
+    if (profile.id == activeId) {
+      if (store.snapshot?.board.model.trim().isNotEmpty == true) {
+        return store.snapshot!.board.model.trim();
+      }
+      return store.snapshot?.board.hostname ?? '';
+    }
+    return profile.routerModel;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    return ListenableBuilder(
+      listenable: _listenable,
+      builder: (context, _) {
+        final cs = context.colorScheme;
+        final profiles = store.routerProfiles;
+        final activeId = store.activeProfileId;
+
+        if (_managing) {
+          return FlClashSheetScaffold(
+            title: '管理路由器',
+            loading: store.busyNotifier,
+            accentAction: GlassCircleButton(
+              tooltip: '完成',
+              isSelected: true,
+              onPressed: () => setState(() => _managing = false),
+              icon: const ui.GlyphIcon(ui.Glyphs.check, size: 19),
+            ),
+            body: Builder(
+              builder: (context) {
+                final bottomPad = MediaQuery.paddingOf(context).bottom;
+                return CustomScrollView(
+                  primary: true,
+                  slivers: [
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(
+                        16,
+                        sheetBodyTopInset(context),
+                        16,
+                        10,
+                      ),
+                      sliver: SliverToBoxAdapter(
+                        child: Text(
+                          '按住左侧手柄拖动排序，点击右侧图标删除',
+                          style: ui.AppTextStyle.caption1
+                              .of(context)
+                              .copyWith(color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                    ),
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(16, 0, 16, bottomPad + 20),
+                      sliver: SliverReorderableList(
+                        itemCount: profiles.length,
+                        onReorderItem: (oldIndex, newIndex) {
+                          HapticFeedback.lightImpact();
+                          unawaited(
+                            store.reorderRouterProfiles(oldIndex, newIndex),
+                          );
+                        },
+                        proxyDecorator: (child, index, animation) {
+                          return AnimatedBuilder(
+                            animation: animation,
+                            builder: (context, _) {
+                              final t = Curves.easeOutCubic.transform(
+                                animation.value,
+                              );
+                              return Transform.scale(
+                                scale: 1.0 + 0.02 * t,
+                                child: child,
+                              );
+                            },
+                          );
+                        },
+                        itemBuilder: (context, index) {
+                          final profile = profiles[index];
+                          final isActive = profile.id == activeId;
+                          return KeyedSubtree(
+                            key: ValueKey(profile.id),
+                            child: Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: _RouterProfileTile(
+                                profile: profile,
+                                isActive: isActive,
+                                busy: store.busyNotifier.value,
+                                hostname: _hostnameFor(profile, activeId),
+                                managing: true,
+                                reorderIndex: index,
+                                canDelete:
+                                    !isActive && profiles.length > 1,
+                                onTap: () {},
+                                onEdit: () {},
+                                onDelete: () =>
+                                    _deleteInManageMode(context, profile),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          );
+        }
+
+        return FlClashSheetScaffold(
+          title: '路由器列表',
+          loading: store.busyNotifier,
+          pillActions: [
+            ui.IconButton(
+              tooltip: '添加路由器',
+              onPressed: () => _openEditor(context, null),
+              icon: const ui.GlyphIcon(AppIcons.plus, size: 19),
+            ),
+          ],
+          fuseMenuInPill: true,
+          menuGlyph: AppIcons.listLines,
+          menuTooltip: '管理',
+          menuItemsBuilder: () => [
+            ui.PopupMenuItem(
+              label: '管理',
+              glyph: AppIcons.edit,
+              onPressed: () {
+                if (mounted) setState(() => _managing = true);
+              },
+            ),
+            ui.PopupMenuItem(
+              label: '测试模式',
+              glyph: AppIcons.flask,
+              section: const ui.PopupMenuSection(),
+              onPressed: () => unawaited(_addDemoRouter(context)),
+            ),
+          ],
+          children: [
+            for (final profile in profiles) ...[
+              _RouterProfileTile(
+                profile: profile,
+                isActive: profile.id == activeId,
+                busy: store.busyNotifier.value,
+                hostname: _hostnameFor(profile, activeId),
+                onTap: () => _switchTo(context, profile),
+                onEdit: () => _openEditor(context, profile),
+              ),
+              const SizedBox(height: 10),
+            ],
+            const SizedBox(height: 4),
+            DashboardBlock(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              onPressed: () => _openEditor(context, null),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                spacing: 8,
+                children: [
+                  ui.GlyphIcon(AppIcons.plus, size: 18, color: cs.primary),
+                  Text(
+                    '添加新路由器',
+                    style: ui.AppTextStyle.body
+                        .of(context, emphasized: true)
+                        .copyWith(color: cs.primary),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _RouterProfileTile extends StatelessWidget {
+  const _RouterProfileTile({
+    required this.profile,
+    required this.isActive,
+    required this.busy,
+    required this.hostname,
+    required this.onTap,
+    required this.onEdit,
+    this.managing = false,
+    this.reorderIndex = 0,
+    this.canDelete = false,
+    this.onDelete,
+  });
+
+  final RouterProfile profile;
+  final bool isActive;
+  final bool busy;
+  final String hostname;
+  final VoidCallback onTap;
+  final VoidCallback onEdit;
+  final bool managing;
+  final int reorderIndex;
+  final bool canDelete;
+  final VoidCallback? onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    final accent = Color(profile.colorArgb);
+    final title = profile.name.trim().isNotEmpty
+        ? profile.name.trim()
+        : (hostname.isNotEmpty ? hostname : profile.displayAddress);
+    final routerNameLabel = hostname.trim().isNotEmpty
+        ? hostname.trim()
+        : (profile.routerModel.trim().isNotEmpty
+              ? profile.routerModel.trim()
+              : profile.displayAddress);
+    final subtitleText = profile.isDemo
+        ? '本地模拟路由器 · 支持全部功能体验'
+        : (routerNameLabel == title ? profile.displayAddress : routerNameLabel);
+
+    final identityRow = Row(
+      spacing: 12,
+      children: [
+        Container(
+          width: 44,
+          height: 44,
+          decoration: ShapeDecoration(
+            color: accent.withValues(alpha: 0.16),
+            shape: ui.AppShape.all(14),
+          ),
+          child: Center(
+            child: ui.GlyphIcon(
+              AppIcons.forRouterLogo(profile.logoKey),
+              size: 22,
+              color: accent,
+            ),
+          ),
+        ),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 3,
+            children: [
+              Row(
+                spacing: 6,
+                children: [
+                  Flexible(
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ui.AppTextStyle.headline.of(context),
+                    ),
+                  ),
+                  if (profile.isDemo)
+                    StatusPill(
+                      label: '测试',
+                      color: accent,
+                      compact: true,
+                    ),
+                  if (isActive)
+                    StatusPill(
+                      label: '当前',
+                      color: cs.success,
+                      compact: true,
+                    ),
+                ],
+              ),
+              Text(
+                subtitleText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ui.AppTextStyle.caption1
+                    .of(context)
+                    .toTabular
+                    .copyWith(color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        shape: ui.AppShape.all(22),
+        color: isActive
+            ? accent.withValues(alpha: 0.10)
+            : ui.SurfaceLevel.card.colorOf(cs),
+        shadows: cs.brightness == Brightness.dark ? null : DashboardShadows.e1,
+      ),
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(22),
+          border: isActive
+              ? Border.all(color: accent.withValues(alpha: 0.55), width: 1.4)
+              : null,
+        ),
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(managing ? 8 : 14, 12, 10, 12),
+          child: Row(
+            spacing: managing ? 8 : 12,
+            children: [
+              if (managing)
+                ReorderableDragStartListener(
+                  index: reorderIndex,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 10,
+                    ),
+                    child: ui.GlyphIcon(
+                      AppIcons.dragHandle,
+                      size: 18,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: managing
+                    ? identityRow
+                    : GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: busy ? null : onTap,
+                        child: identityRow,
+                      ),
+              ),
+              if (managing)
+                ui.IconButton(
+                  tooltip: canDelete ? '删除路由器' : '无法删除当前项',
+                  onPressed: onDelete,
+                  icon: ui.GlyphIcon(
+                    AppIcons.trash,
+                    size: 18,
+                    color: canDelete
+                        ? cs.destructive
+                        : cs.onSurfaceVariant.withValues(alpha: 0.38),
+                  ),
+                )
+              else
+                ui.IconButton(
+                  tooltip: '编辑路由器',
+                  onPressed: onEdit,
+                  icon: const ui.GlyphIcon(AppIcons.edit, size: 18),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RouterProfileEditorPage extends StatefulWidget {
+  const _RouterProfileEditorPage({
+    required this.store,
+    this.initial,
+  });
+
+  final RouterStore store;
+  final RouterProfile? initial;
+
+  @override
+  State<_RouterProfileEditorPage> createState() =>
+      _RouterProfileEditorPageState();
+}
+
+class _RouterProfileEditorPageState extends State<_RouterProfileEditorPage> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _hostCtrl;
+  late final TextEditingController _portCtrl;
+  late final TextEditingController _sshPortCtrl;
+  late final TextEditingController _userCtrl;
+  late final TextEditingController _passCtrl;
+  late final TextEditingController _keyCtrl;
+  late final TextEditingController _passphraseCtrl;
+
+  late bool _useHttps;
+  late SshAuthMode _sshAuthMode;
+  late String _logoKey;
+  late int _colorArgb;
+  late String _tlsCertSha256;
+  late String _sshHostKeySha256;
+
+  bool _testing = false;
+  bool _saving = false;
+  bool _resettingDemo = false;
+  RouterConnectionTestResult? _testResult;
+
+  bool get _isEditing => widget.initial != null;
+  bool get _isDemo => widget.initial?.isDemo == true;
+  bool get _isCurrentActive =>
+      widget.initial != null &&
+      widget.initial!.id == widget.store.activeProfileId;
+
+  @override
+  void initState() {
+    super.initState();
+    final init = widget.initial;
+    _useHttps = init?.useHttps ?? false;
+    _sshAuthMode = init?.sshAuthMode ?? SshAuthMode.password;
+    _logoKey = init?.logoKey ?? 'router';
+    _colorArgb = init?.colorArgb ?? widget.store.seedArgb;
+    _tlsCertSha256 = init?.tlsCertSha256 ?? '';
+    _sshHostKeySha256 = init?.sshHostKeySha256 ?? '';
+    _nameCtrl = TextEditingController(text: init?.name ?? '');
+    _hostCtrl = TextEditingController(text: init?.cleanHost ?? '10.0.0.1');
+    _portCtrl = TextEditingController(
+      text: '${init?.port ?? (_useHttps ? 443 : 80)}',
+    );
+    _sshPortCtrl = TextEditingController(text: '${init?.sshPort ?? 22}');
+    _userCtrl = TextEditingController(text: init?.username ?? 'root');
+    _passCtrl = TextEditingController(text: init?.password ?? '');
+    _keyCtrl = TextEditingController(text: init?.sshPrivateKey ?? '');
+    _passphraseCtrl = TextEditingController(text: init?.sshPassphrase ?? '');
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _hostCtrl.dispose();
+    _portCtrl.dispose();
+    _sshPortCtrl.dispose();
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    _keyCtrl.dispose();
+    _passphraseCtrl.dispose();
+    super.dispose();
+  }
+
+  RouterProfile _buildDraft() {
+    final rawHost = _hostCtrl.text.trim();
+    final cleanHost = RouterProfile(id: '', name: '', host: rawHost).cleanHost;
+    final defaultPort = _useHttps ? 443 : 80;
+    final parsedPort = int.tryParse(_portCtrl.text.trim()) ?? defaultPort;
+    final parsedSshPort = int.tryParse(_sshPortCtrl.text.trim()) ?? 22;
+    final hostChanged =
+        widget.initial != null && widget.initial!.cleanHost != cleanHost;
+    return RouterProfile(
+      id: widget.initial?.id ?? '',
+      name: _nameCtrl.text.trim(),
+      host: cleanHost,
+      port: parsedPort.clamp(1, 65535),
+      useHttps: _useHttps,
+      sshPort: parsedSshPort.clamp(1, 65535),
+      username: _userCtrl.text.trim().isEmpty ? 'root' : _userCtrl.text.trim(),
+      password: _passCtrl.text,
+      sshAuthMode: _sshAuthMode,
+      sshPrivateKey: _keyCtrl.text.trim(),
+      sshPassphrase: _passphraseCtrl.text,
+      logoKey: _logoKey,
+      colorArgb: _colorArgb,
+      routerModel: widget.initial?.routerModel ?? '',
+      tlsCertSha256: hostChanged ? '' : _tlsCertSha256,
+      sshHostKeySha256: hostChanged ? '' : _sshHostKeySha256,
+      isDemo: widget.initial?.isDemo ?? false,
+    );
+  }
+
+  Future<void> _importPrivateKeyFile() async {
+    dismissKeyboardFocus();
+    final picked = await widget.store.prefs.pickFile();
+    if (picked == null || !mounted) return;
+    try {
+      final text = await File(picked.path).readAsString();
+      if (!mounted) return;
+      _keyCtrl.text = text.trim();
+      setState(() => _testResult = null);
+      showToast(
+        context,
+        '已导入私钥文件 ${picked.name}',
+        level: ui.BannerLevel.success,
+      );
+    } catch (e) {
+      if (mounted) {
+        showToast(context, '读取私钥文件失败：$e', level: ui.BannerLevel.error);
+      }
+    }
+  }
+
+  Future<void> _runTest() async {
+    dismissKeyboardFocus();
+    final draft = _buildDraft();
+    if (draft.cleanHost.isEmpty) {
+      showToast(context, '请先填写路由器 IP 或域名', level: ui.BannerLevel.error);
+      return;
+    }
+    if (draft.sshAuthMode == SshAuthMode.privateKey) {
+      final keyErr = SshService.validatePrivateKey(
+        draft.sshPrivateKey,
+        draft.sshPassphrase,
+      );
+      if (keyErr != null) {
+        showToast(context, keyErr, level: ui.BannerLevel.error);
+        return;
+      }
+    }
+    setState(() {
+      _testing = true;
+      _testResult = null;
+    });
+    final res = await widget.store.testRouterProfile(draft);
+    if (!mounted) return;
+    setState(() {
+      _testing = false;
+      _testResult = res;
+    });
+  }
+
+  Future<void> _save({required bool switchNow}) async {
+    dismissKeyboardFocus();
+    final draft = _buildDraft();
+    if (draft.cleanHost.isEmpty) {
+      showToast(context, '请输入路由器 IP 或域名', level: ui.BannerLevel.error);
+      return;
+    }
+    setState(() => _saving = true);
+    if (switchNow) {
+      final res = await widget.store.switchRouterProfile(draft);
+      if (!mounted) return;
+      setState(() => _saving = false);
+      if (res.ok) {
+        Navigator.of(context, rootNavigator: true).maybePop();
+      }
+      showActionToast(context, res);
+      return;
+    }
+
+    await widget.store.saveRouterProfile(draft);
+    if (!mounted) return;
+    setState(() => _saving = false);
+    Navigator.of(context).pop();
+    showToast(context, '已保存路由器配置', level: ui.BannerLevel.success);
+  }
+
+  Future<void> _resetDemoState() async {
+    final init = widget.initial;
+    if (init == null || !init.isDemo || _resettingDemo) return;
+    final confirmed = await showConfirmDialog(
+      context,
+      title: '重置模拟数据',
+      message: '将清除所有模拟开关、Wi-Fi、防火墙、软件包与 OpenClash 改动并恢复初始状态，是否继续？',
+      confirmLabel: '重置',
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _resettingDemo = true);
+    final res = await widget.store.resetDemoRouterState(init.id);
+    if (!mounted) return;
+    setState(() => _resettingDemo = false);
+    showActionToast(context, res);
+  }
+
+  Future<void> _deleteProfile() async {
+    final init = widget.initial;
+    if (init == null) return;
+    final confirmed = await showConfirmDialog(
+      context,
+      title: '删除路由器配置',
+      message: '确定移除 ${init.name.isNotEmpty ? init.name : init.displayAddress}？',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (!confirmed || !mounted) return;
+    final res = await widget.store.deleteRouterProfile(init.id);
+    if (!mounted) return;
+    if (res.ok) {
+      Navigator.of(context).pop();
+    }
+    showActionToast(context, res);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    final selectedColor = Color(_colorArgb);
+
+    return FlClashSheetScaffold(
+      title: _isEditing ? '编辑路由器' : '添加路由器',
+      showBack: true,
+      children: [
+        SheetSectionCard(
+          title: '外观与标识',
+          children: [
+            const SheetFieldLabel('显示名称'),
+            ui.TextField(
+              controller: _nameCtrl,
+              decoration: const ui.InputDecoration(hintText: '例如：主路由 / 客厅 AP'),
+              textInputAction: TextInputAction.next,
+            ),
+            const SizedBox(height: 14),
+            const SheetFieldLabel('Logo 样式'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final choice in AppIcons.routerLogoChoices)
+                  GestureDetector(
+                    onTap: () => setState(() => _logoKey = choice.key),
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 160),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _logoKey == choice.key
+                            ? selectedColor.withValues(alpha: 0.18)
+                            : cs.surfaceContainerHigh,
+                        borderRadius: BorderRadius.circular(12),
+                        border: _logoKey == choice.key
+                            ? Border.all(color: selectedColor, width: 1.4)
+                            : null,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        spacing: 6,
+                        children: [
+                          ui.GlyphIcon(
+                            choice.glyph,
+                            size: 16,
+                            color: _logoKey == choice.key
+                                ? selectedColor
+                                : cs.onSurfaceVariant,
+                          ),
+                          Text(
+                            choice.label,
+                            style: ui.AppTextStyle.caption1.of(context),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            const SheetFieldLabel('Logo 主题色'),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                for (final argb in AppIcons.routerColorChoices)
+                  GestureDetector(
+                    onTap: () => setState(() => _colorArgb = argb),
+                    child: Container(
+                      width: 30,
+                      height: 30,
+                      decoration: BoxDecoration(
+                        color: Color(argb),
+                        shape: BoxShape.circle,
+                        border: _colorArgb == argb
+                            ? Border.all(color: cs.onSurface, width: 2.5)
+                            : null,
+                      ),
+                      child: _colorArgb == argb
+                          ? const Center(
+                              child: ui.GlyphIcon(
+                                ui.Glyphs.check,
+                                size: 15,
+                                color: Color(0xFFFFFFFF),
+                              ),
+                            )
+                          : null,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+          ],
+        ),
+        const SizedBox(height: 14),
+        if (_isDemo)
+          SheetSectionCard(
+            title: '测试模式说明',
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 6, bottom: 12),
+                child: Text(
+                  '此路由器运行在本地离线模拟环境中，主页图表、终端管理、Wi-Fi、接口、防火墙、UPnP、软件包、Samba 共享、OpenClash 面板与 SSH 终端均可自由开关设置，不会影响任何真实网络设备。',
+                  style: ui.AppTextStyle.footnote
+                      .of(context)
+                      .copyWith(color: cs.onSurfaceVariant, height: 1.45),
+                ),
+              ),
+              ui.OutlinedButton(
+                onPressed: (_saving || _resettingDemo) ? null : _resetDemoState,
+                child: Text(_resettingDemo ? '重置中...' : '重置模拟数据'),
+              ),
+              const SizedBox(height: 10),
+            ],
+          )
+        else
+          SheetSectionCard(
+            title: '连接设置',
+          children: [
+            const SheetFieldLabel('连接协议'),
+            ui.SegmentedControl<bool>(
+              size: ui.TonalButtonSize.section,
+              stretches: true,
+              value: _useHttps,
+              segments: const [
+                (false, 'HTTP'),
+                (true, 'HTTPS'),
+              ],
+              onChanged: (v) {
+                setState(() {
+                  _useHttps = v;
+                  final currentPort = _portCtrl.text.trim();
+                  if (v && currentPort == '80') _portCtrl.text = '443';
+                  if (!v && currentPort == '443') _portCtrl.text = '80';
+                  _testResult = null;
+                });
+              },
+            ),
+            const SizedBox(height: 12),
+            Row(
+              spacing: 10,
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const SheetFieldLabel('IP / 域名'),
+                      ui.TextField(
+                        controller: _hostCtrl,
+                        decoration: const ui.InputDecoration(hintText: '10.0.0.1'),
+                        keyboardType: TextInputType.url,
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const SheetFieldLabel('Web 端口'),
+                      ui.TextField(
+                        controller: _portCtrl,
+                        decoration: ui.InputDecoration(
+                          hintText: _useHttps ? '443' : '80',
+                        ),
+                        keyboardType: TextInputType.number,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              spacing: 10,
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const SheetFieldLabel('用户名'),
+                      ui.TextField(
+                        controller: _userCtrl,
+                        decoration: const ui.InputDecoration(hintText: 'root'),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const SheetFieldLabel('SSH 端口'),
+                      ui.TextField(
+                        controller: _sshPortCtrl,
+                        decoration: const ui.InputDecoration(hintText: '22'),
+                        keyboardType: TextInputType.number,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const SheetFieldLabel('路由器管理密码（uBus / SSH）'),
+            ui.SecretTextFormField(
+              controller: _passCtrl,
+              decoration: const ui.InputDecoration(hintText: '输入管理密码'),
+            ),
+            const SizedBox(height: 12),
+            const SheetFieldLabel('SSH 登录方式'),
+            ui.SegmentedControl<SshAuthMode>(
+              size: ui.TonalButtonSize.section,
+              stretches: true,
+              value: _sshAuthMode,
+              segments: const [
+                (SshAuthMode.password, '密码登录'),
+                (SshAuthMode.privateKey, '私钥登录'),
+              ],
+              onChanged: (m) => setState(() {
+                _sshAuthMode = m;
+                _testResult = null;
+              }),
+            ),
+            if (_sshAuthMode == SshAuthMode.privateKey) ...[
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const SheetFieldLabel('SSH 私钥内容 (OpenSSH / PEM)'),
+                  ui.TonalChip(
+                    label: '从文件导入',
+                    color: cs.primaryContainer,
+                    foregroundColor: cs.onPrimaryContainer,
+                    onPressed: _importPrivateKeyFile,
+                  ),
+                ],
+              ),
+              ui.TextField(
+                controller: _keyCtrl,
+                decoration: const ui.InputDecoration(
+                  hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',
+                ),
+                minLines: 4,
+                maxLines: 6,
+              ),
+              const SizedBox(height: 10),
+              const SheetFieldLabel('私钥口令 Passphrase（无加密可留空）'),
+              ui.SecretTextFormField(
+                controller: _passphraseCtrl,
+                decoration: const ui.InputDecoration(hintText: '可选密钥解密口令'),
+              ),
+            ],
+            if (_tlsCertSha256.isNotEmpty || _sshHostKeySha256.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              DashboardBlock(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 6,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '已信任安全指纹 (TOFU)',
+                            style: ui.AppTextStyle.caption1.of(
+                              context,
+                              emphasized: true,
+                            ),
+                          ),
+                        ),
+                        ui.TonalButton(
+                          label: '重置指纹',
+                          size: ui.TonalButtonSize.compact,
+                          onPressed: () async {
+                            final id = widget.initial?.id ?? '';
+                            if (id.isNotEmpty) {
+                              await widget.store
+                                  .clearProfileTrustedFingerprints(id);
+                            }
+                            if (!mounted) return;
+                            setState(() {
+                              _tlsCertSha256 = '';
+                              _sshHostKeySha256 = '';
+                              _testResult = null;
+                            });
+                            showToast(
+                              this.context,
+                              '已清除本地安全指纹，下次连接将重新记录',
+                              level: ui.BannerLevel.info,
+                            );
+                          },
+                        ),
+                      ],
+                    ),
+                    if (_tlsCertSha256.isNotEmpty)
+                      Text(
+                        'TLS: ${_tlsCertSha256.length > 24 ? '${_tlsCertSha256.substring(0, 24)}…' : _tlsCertSha256}',
+                        style: ui.AppTextStyle.caption2
+                            .of(context)
+                            .toTabular
+                            .copyWith(
+                              fontFamily: 'monospace',
+                              color: cs.onSurfaceVariant,
+                            ),
+                      ),
+                    if (_sshHostKeySha256.isNotEmpty)
+                      Text(
+                        'SSH: ${_sshHostKeySha256.length > 24 ? '${_sshHostKeySha256.substring(0, 24)}…' : _sshHostKeySha256}',
+                        style: ui.AppTextStyle.caption2
+                            .of(context)
+                            .toTabular
+                            .copyWith(
+                              fontFamily: 'monospace',
+                              color: cs.onSurfaceVariant,
+                            ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+          ],
+        ),
+        if (_testResult != null) ...[
+          const SizedBox(height: 12),
+          DashboardCard(
+            radius: 18,
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 8,
+              children: [
+                Row(
+                  spacing: 8,
+                  children: [
+                    StatusPill(
+                      label: _testResult!.ubusOk ? 'uBus 正常' : 'uBus 失败',
+                      color: _testResult!.ubusOk ? cs.success : cs.destructive,
+                      compact: true,
+                    ),
+                    Expanded(
+                      child: Text(
+                        _testResult!.ubusMessage,
+                        style: ui.AppTextStyle.caption1.of(context),
+                      ),
+                    ),
+                  ],
+                ),
+                if (_testResult!.hasSshResult)
+                  Row(
+                    spacing: 8,
+                    children: [
+                      StatusPill(
+                        label: _testResult!.sshOk ? 'SSH 正常' : 'SSH 失败',
+                        color: _testResult!.sshOk ? cs.success : cs.destructive,
+                        compact: true,
+                      ),
+                      Expanded(
+                        child: Text(
+                          _testResult!.sshMessage,
+                          style: ui.AppTextStyle.caption1.of(context),
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        if (_isDemo)
+          SizedBox(
+            height: 48,
+            child: ui.FilledButton(
+              onPressed: (_saving || _resettingDemo)
+                  ? null
+                  : () => _save(switchNow: !_isCurrentActive),
+              child: Text(
+                _saving
+                    ? '保存中...'
+                    : (_isCurrentActive ? '保存更新' : '保存并切换'),
+              ),
+            ),
+          )
+        else
+          BentoTwoColumn(
+            left: ui.OutlinedButton(
+              onPressed: (_testing || _saving) ? null : _runTest,
+              child: Text(_testing ? '测试中...' : '测试连接'),
+            ),
+            right: ui.FilledButton(
+              onPressed: (_testing || _saving)
+                  ? null
+                  : () => _save(switchNow: !_isCurrentActive),
+              child: Text(
+                _saving
+                    ? '保存中...'
+                    : (_isCurrentActive ? '保存更新' : '保存并切换'),
+              ),
+            ),
+          ),
+        if (_isEditing && !_isCurrentActive) ...[
+          const SizedBox(height: 10),
+          ui.TextButton(
+            onPressed: _saving ? null : _deleteProfile,
+            child: Text(
+              '删除此路由器配置',
+              style: TextStyle(color: cs.destructive),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+}

@@ -1,0 +1,2927 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/prism_ui.dart' as ui;
+
+import 'demo_router_backend.dart';
+import 'format_utils.dart';
+import 'models.dart';
+import 'prefs_store.dart';
+import 'ssh_service.dart';
+import 'ubus_client.dart';
+import 'ubus_openwrt_ext.dart';
+
+typedef ActionResult = ({bool ok, String message});
+
+/// FlClash-inspired palette presets matching Prism UI's HCT seed color engine.
+const themeSeedPresets = <(String name, int argb)>[
+  ('蔚蓝', 0xFF2F6BFF),
+  ('青碧', 0xFF0EA5E9),
+  ('翡翠', 0xFF10B981),
+  ('紫罗兰', 0xFF7C5CFF),
+  ('玫瑰', 0xFFF43F5E),
+  ('琥珀', 0xFFF59E0B),
+  ('石板灰', 0xFF64748B),
+];
+
+typedef ProxyIpFetcher = Future<ProxyOutboundIpInfo?> Function();
+
+class RouterStore extends ChangeNotifier {
+  RouterStore({
+    UbusClient? client,
+    PrefsStore? prefs,
+    SshService? sshService,
+    this.proxyIpFetcher,
+  }) : _postOverride = client?.postOverride,
+       _client = client ?? UbusClient(),
+       prefs = prefs ?? PrefsStore(),
+       sshService = sshService ?? const SshService() {
+    _client.sshService = this.sshService;
+    _client.sshProfileProvider = () => activeProfile;
+    SshService.onPinHostKey = pinProfileSshHostKey;
+  }
+
+  final UbusHttpPost? _postOverride;
+  UbusClient _client;
+  UbusClient get client => _client;
+  final PrefsStore prefs;
+  final SshService sshService;
+  final ProxyIpFetcher? proxyIpFetcher;
+  final Map<String, DemoRouterBackend> _demoBackends = {};
+
+  DemoRouterBackend demoBackendFor(RouterProfile profile) {
+    return _demoBackends.putIfAbsent(
+      profile.id,
+      () => DemoRouterBackend(profileName: profile.name),
+    );
+  }
+
+  DemoRouterBackend? get activeDemoBackend {
+    final p = activeProfile;
+    if (p == null || !p.isDemo) return null;
+    return demoBackendFor(p);
+  }
+
+  bool get isDemoActive => activeProfile?.isDemo == true;
+
+  static const _historyCap = 45;
+  static const _maxSyslogEntries = 400;
+  int _sessionGen = 0;
+  int get sessionGen => _sessionGen;
+  bool _disposed = false;
+  bool get isDisposed => _disposed;
+
+  SnapshotResponse? _clientItemsCacheSnapshot;
+  final Map<(bool, ClientSortMode, bool, bool), List<ClientDisplayItem>>
+      _clientItemsCache = {};
+
+  // Fine-grained notifiers so background polling never triggers full-app
+  // PrismApp/Theme rebuilds or offscreen tab repaints.
+  final ValueNotifier<int> appRevision = ValueNotifier(0);
+  final ValueNotifier<int> snapshotRevision = ValueNotifier(0);
+  final ValueNotifier<int> connectionsRevision = ValueNotifier(0);
+  final ValueNotifier<int> networkRevision = ValueNotifier(0);
+  final ValueNotifier<int> systemRevision = ValueNotifier(0);
+  final ValueNotifier<int> appsRevision = ValueNotifier(0);
+  final ValueNotifier<int> dashboardLayoutRevision = ValueNotifier(0);
+  final ValueNotifier<int> clientsFilterRevision = ValueNotifier(0);
+  final ValueNotifier<int> profilesRevision = ValueNotifier(0);
+  final ValueNotifier<int> realtimeRevision = ValueNotifier(0);
+  final ValueNotifier<int> packagesRevision = ValueNotifier(0);
+  final ValueNotifier<bool> busyNotifier = ValueNotifier(false);
+
+  // Saved router profiles & version info
+  List<RouterProfile> routerProfiles = const [];
+  String activeProfileId = '';
+  String appVersionLabel =
+      'v${PrefsStore.fallbackVersionName} (${PrefsStore.fallbackBuildNumber})';
+
+  // Dashboard card layout (FlClash-style add / delete / drag-reorder)
+  List<DashboardCardId> dashboardCards = List<DashboardCardId>.of(
+    DashboardCardId.defaultOrder,
+  );
+  bool dashboardEditing = false;
+
+  // Clients page sort & filter state (controlled via top-right PopupMenu & category bar)
+  ClientSortMode clientSortMode = ClientSortMode.rate;
+  bool clientSortAsc = false;
+  String clientStatusFilter = 'online'; // online | offline | all
+  String clientAccessFilter = 'all'; // all | wifi | wired
+  String clientCategoryFilter = 'all'; // all | phone | laptop | tablet | ...
+  bool clientGroupByCategory = false;
+
+  // Preferences
+  bool initialized = false;
+  String host = 'http://10.0.0.1';
+  String username = 'root';
+  String savedPassword = '';
+  bool rememberPassword = true;
+  int refreshSeconds = 3;
+
+  // Appearance (FlClash-inspired Prism UI settings)
+  int seedArgb = 0xFF2F6BFF;
+  String themeModeKey = 'system'; // system | light | dark
+  String colorStyleKey = 'vivid'; // vivid | soft | tinted | monochrome
+  String glassQualityKey = 'standard'; // standard | ultra | off
+  bool pureBlack = false;
+
+  // Auth / Connection
+  bool loggedIn = false;
+  bool loggingIn = false;
+  bool autoConnecting = false;
+  String? loginError;
+
+  // Snapshot & live history
+  SnapshotResponse? snapshot;
+  bool loadingSnapshot = false;
+  String? lastError;
+  DateTime? lastUpdated;
+  String? selectedWanName;
+  DateTime? _lastSnapshotCacheSavedAt;
+
+  CpuTicks? _prevCpu;
+  ByteTotals? _prevCounters;
+  int? _prevSnapshotTime;
+  double? computedCpuPercent;
+  RatePair currentRate = RatePair.zero;
+
+  final List<double> rxSeries = [];
+  final List<double> txSeries = [];
+  int historyRevision = 0;
+  bool _historyBootstrapped = false;
+
+  // Connections (secondary page)
+  ConnectionsResponse? connections;
+  bool loadingConnections = false;
+  bool connectionsPaused = false;
+  String connFilterIp = '';
+  String connFilterProto = 'all';
+  String connFilterState = 'all';
+  String connFilterQuery = '';
+
+  // Network (Wireless / Interfaces / UPnP)
+  List<WifiConfigItem> wifiConfigs = const [];
+  List<NetworkInterfaceDetail> interfaces = const [];
+  List<UpnpRule> upnpRules = const [];
+  UpnpConfig? upnpConfig;
+  bool loadingNetwork = false;
+  String? networkError;
+
+  // System (Services / Logs)
+  List<RouterService> services = const [];
+  List<SyslogEntry> syslog = const [];
+  bool loadingSystem = false;
+  String? systemError;
+
+  // Apps (OpenClash & Network Share) + Proxy Outbound IP
+  OpenClashSummary openClash = const OpenClashSummary();
+  NetworkShareState networkShare = const NetworkShareState();
+  ProxyOutboundIpInfo? proxyOutboundIp;
+  bool loadingApps = false;
+  bool appsEverLoaded = false;
+  bool loadingProxyIp = false;
+  DateTime? _lastProxyIpFetchAt;
+  String? appsError;
+
+  // Realtime Stats (OpenWrt luci.getRealtimeStats 4 views)
+  RealtimeStatsSnapshot realtimeStats = const RealtimeStatsSnapshot();
+  bool loadingRealtimeStats = false;
+  String? realtimeStatsError;
+
+  // Package Manager (apk / opkg)
+  PackageBackend packageBackend = PackageBackend.unknown;
+  List<RouterPackage> routerPackages = const [];
+  List<PackageMountPoint> packageMounts = const [];
+  bool loadingPackages = false;
+  String? packagesError;
+
+  // MaoFan 1.2.0 online update & notices state
+  String maofanInstalledVersion = '';
+  MaofanReleaseInfo? maofanLatestRelease;
+  bool checkingMaofanUpdate = false;
+  String? maofanUpdateCheckError;
+  bool maofanUpdateBannerDismissed = false;
+  bool offloadNoticeDismissed = false;
+  bool _maofanAutoCheckedThisSession = false;
+
+  bool get hasMaofanUpdate {
+    final release = maofanLatestRelease;
+    if (release == null || release.version.isEmpty) return false;
+    final installed = maofanInstalledVersion.isNotEmpty
+        ? maofanInstalledVersion
+        : (snapshot?.update.version ?? '');
+    if (installed.isEmpty) return false;
+    return compareSemver(release.version, installed) > 0;
+  }
+
+  void dismissMaofanUpdateBanner() {
+    if (maofanUpdateBannerDismissed) return;
+    maofanUpdateBannerDismissed = true;
+    _bumpSnapshot();
+  }
+
+  void dismissOffloadNotice() {
+    if (offloadNoticeDismissed) return;
+    offloadNoticeDismissed = true;
+    _bumpSnapshot();
+  }
+
+  Timer? _pollTimer;
+  Timer? _connTimer;
+  Timer? _autoReconnectTimer;
+  int _autoReconnectAttempts = 0;
+  bool _pollingNow = false;
+  bool _pollingConnNow = false;
+  bool _connectionsActive = false;
+  int _busyCount = 0;
+
+  void _pushBusy(bool delta) {
+    if (_disposed) return;
+    _busyCount = math.max(0, _busyCount + (delta ? 1 : -1));
+    final next = _busyCount > 0;
+    if (busyNotifier.value != next) {
+      busyNotifier.value = next;
+    }
+  }
+
+  void _bumpApp() {
+    if (_disposed) return;
+    appRevision.value++;
+    notifyListeners();
+  }
+
+  void _bumpSnapshot() {
+    if (_disposed) return;
+    snapshotRevision.value++;
+  }
+
+  void _bumpConnections() {
+    if (_disposed) return;
+    connectionsRevision.value++;
+  }
+
+  void _bumpNetwork() {
+    if (_disposed) return;
+    networkRevision.value++;
+  }
+
+  void _bumpSystem() {
+    if (_disposed) return;
+    systemRevision.value++;
+  }
+
+  void _bumpApps() {
+    if (_disposed) return;
+    appsRevision.value++;
+  }
+
+  /// Safe external hook for controllers (e.g. OpenClashController) to notify
+  /// Apps listeners after checking session generation and disposal.
+  void notifyAppsUpdated() => _bumpApps();
+
+  void _bumpProfiles() {
+    if (_disposed) return;
+    profilesRevision.value++;
+  }
+
+  void _bumpRealtime() {
+    if (_disposed) return;
+    realtimeRevision.value++;
+  }
+
+  void _bumpPackages() {
+    if (_disposed) return;
+    packagesRevision.value++;
+  }
+
+  RouterProfile? _profileById(String id) {
+    if (id.isEmpty) return activeProfile;
+    for (final p in routerProfiles) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  UbusClient _createClientForProfile({
+    String? profileId,
+    RouterProfile? profile,
+    String pinnedTlsSha256 = '',
+    void Function(String sha256)? onPinTlsFingerprint,
+  }) {
+    final targetProfile =
+        profile ??
+        (profileId != null && profileId.isNotEmpty
+            ? _profileById(profileId)
+            : null);
+    final demo = targetProfile?.isDemo == true
+        ? demoBackendFor(targetProfile!)
+        : null;
+    final c = UbusClient(
+      postOverride: demo != null ? null : _postOverride,
+      demoBackend: demo,
+      pinnedTlsSha256: pinnedTlsSha256,
+      onPinTlsFingerprint:
+          onPinTlsFingerprint ??
+          (profileId != null && profileId.isNotEmpty
+              ? (fp) => pinProfileTlsFingerprint(profileId, fp)
+              : null),
+    );
+    c.sshService = sshService;
+    c.sshProfileProvider = () => profileId != null && profileId.isNotEmpty
+        ? _profileById(profileId)
+        : activeProfile;
+    return c;
+  }
+
+  void pinProfileTlsFingerprint(String profileId, String sha256) {
+    if (_disposed || profileId.isEmpty || sha256.isEmpty) return;
+    final idx = routerProfiles.indexWhere((p) => p.id == profileId);
+    if (idx < 0) return;
+    if (routerProfiles[idx].tlsCertSha256.toLowerCase() ==
+        sha256.toLowerCase()) {
+      return;
+    }
+    final next = List<RouterProfile>.of(routerProfiles);
+    next[idx] = next[idx].copyWith(tlsCertSha256: sha256.toLowerCase());
+    routerProfiles = next;
+    if (profileId == activeProfileId) {
+      _client.updatePinnedTlsSha256(sha256.toLowerCase());
+    }
+    unawaited(_persistProfiles());
+    _bumpProfiles();
+  }
+
+  void pinProfileSshHostKey(String profileId, String sha256) {
+    if (_disposed || profileId.isEmpty || sha256.isEmpty) return;
+    final idx = routerProfiles.indexWhere((p) => p.id == profileId);
+    if (idx < 0) return;
+    if (routerProfiles[idx].sshHostKeySha256.toLowerCase() ==
+        sha256.toLowerCase()) {
+      return;
+    }
+    final next = List<RouterProfile>.of(routerProfiles);
+    next[idx] = next[idx].copyWith(sshHostKeySha256: sha256.toLowerCase());
+    routerProfiles = next;
+    unawaited(_persistProfiles());
+    _bumpProfiles();
+  }
+
+  Future<void> clearProfileTrustedFingerprints(String profileId) async {
+    final idx = routerProfiles.indexWhere((p) => p.id == profileId);
+    if (idx < 0) return;
+    final next = List<RouterProfile>.of(routerProfiles);
+    next[idx] = next[idx].copyWith(tlsCertSha256: '', sshHostKeySha256: '');
+    routerProfiles = next;
+    if (profileId == activeProfileId) {
+      _client.updatePinnedTlsSha256('');
+    }
+    await _persistProfiles();
+    _bumpProfiles();
+  }
+
+  RouterProfile? get activeProfile {
+    if (routerProfiles.isEmpty) return null;
+    for (final p in routerProfiles) {
+      if (p.id == activeProfileId) return p;
+    }
+    return routerProfiles.first;
+  }
+
+  String get activeRouterDisplayName {
+    final p = activeProfile;
+    if (p != null && p.name.trim().isNotEmpty) {
+      return p.name.trim();
+    }
+    final hn = snapshot?.board.hostname.trim() ?? '';
+    if (hn.isNotEmpty) return hn;
+    final model = snapshot?.board.model.trim() ?? '';
+    if (model.isNotEmpty && model != 'OpenWrt Router') return model;
+    if (p != null && p.displayAddress != '-') return p.displayAddress;
+    return 'MyWRT';
+  }
+
+  String get activeRouterLogoKey => activeProfile?.logoKey ?? 'router';
+
+  Color get activeRouterColor => Color(activeProfile?.colorArgb ?? seedArgb);
+
+  ui.ThemeMode get themeMode => switch (themeModeKey) {
+    'light' => ui.ThemeMode.light,
+    'dark' => ui.ThemeMode.dark,
+    _ => ui.ThemeMode.system,
+  };
+
+  ui.ColorStyle get colorStyle => switch (colorStyleKey) {
+    'soft' => ui.ColorStyle.soft,
+    'tinted' => ui.ColorStyle.tinted,
+    'monochrome' => ui.ColorStyle.monochrome,
+    _ => ui.ColorStyle.vivid,
+  };
+
+  ui.LiquidGlassQuality? get liquidGlassQuality => switch (glassQualityKey) {
+    'ultra' => ui.LiquidGlassQuality.ultra,
+    'off' => null,
+    _ => ui.LiquidGlassQuality.standard,
+  };
+
+  Color get seedColor => Color(seedArgb);
+
+  WanItem? get activeWan {
+    final s = snapshot;
+    if (s == null || s.wans.isEmpty) return null;
+    if (selectedWanName != null) {
+      for (final w in s.wans) {
+        if (w.name == selectedWanName) return w;
+      }
+    }
+    for (final w in s.wans) {
+      if (w.name == s.wan.name) return w;
+    }
+    return s.wans.first;
+  }
+
+  double get effectiveCpuPercent {
+    final s = snapshot;
+    if (s == null) return 0;
+    return (s.cpuPercent ?? computedCpuPercent ?? 0).clamp(0.0, 100.0);
+  }
+
+  /// Merges the latest `snapshot.radios` live client counts onto UCI wireless
+  /// configs so each wireless radio always displays real-time associated clients.
+  List<WifiConfigItem> get resolvedWifiConfigs {
+    final radios = snapshot?.radios ?? const <RadioSummary>[];
+    if (wifiConfigs.isEmpty) return const [];
+    if (radios.isEmpty) return wifiConfigs;
+    return [
+      for (final item in wifiConfigs)
+        () {
+          if (item.disabled) return item.copyWithLive(liveClients: 0);
+          final matched = UbusClient.matchRadioForWifi(item, radios);
+          if (matched == null) return item;
+          return item.copyWithLive(
+            liveIfname: item.liveIfname ?? matched.device,
+            liveClients: matched.clients,
+            liveChannel: matched.channel ?? item.liveChannel,
+            liveHtmode: matched.htmode ?? item.liveHtmode,
+            band: matched.band.isNotEmpty ? matched.band : item.band,
+          );
+        }(),
+    ];
+  }
+
+  Future<void> init() async {
+    await prefs.init();
+    final pkgInfo = await prefs.getPackageInfo();
+    appVersionLabel = 'v${pkgInfo.versionName} (${pkgInfo.versionCode})';
+
+    host = prefs.getString('host', fallback: 'http://10.0.0.1');
+    username = prefs.getString('username', fallback: 'root');
+    rememberPassword = prefs.getBool('remember', fallback: true);
+    final secretFallback = prefs.getSecret('fallback_password');
+    final legacyPlainPassword = prefs.getString('password');
+    savedPassword = rememberPassword
+        ? (secretFallback.isNotEmpty ? secretFallback : legacyPlainPassword)
+        : '';
+    refreshSeconds = prefs.getInt('refreshSeconds', fallback: 3).clamp(2, 15);
+    seedArgb = prefs.getInt('seedArgb', fallback: 0xFF2F6BFF);
+    themeModeKey = prefs.getString('themeMode', fallback: 'system');
+    colorStyleKey = prefs.getString('colorStyle', fallback: 'vivid');
+    glassQualityKey = prefs.getString('glassQuality', fallback: 'standard');
+    pureBlack = prefs.getBool('pureBlack', fallback: false);
+
+    final needsSecretMigration = _loadSavedProfiles() ||
+        legacyPlainPassword.isNotEmpty;
+    if (needsSecretMigration) {
+      unawaited(_persistProfiles());
+    }
+
+    final rawCards = prefs.getString('dashboardCards');
+    if (rawCards.isNotEmpty) {
+      final parsed = <DashboardCardId>[];
+      for (final token in rawCards.split(',')) {
+        final id = DashboardCardId.fromKey(token.trim());
+        if (id != null && !parsed.contains(id)) parsed.add(id);
+      }
+      if (parsed.isNotEmpty) {
+        dashboardCards = parsed;
+      }
+    }
+
+    final initialProfile = activeProfile;
+    final isInitialDemo = initialProfile != null && initialProfile.isDemo;
+    final hasAutoLogin =
+        isInitialDemo ||
+        (rememberPassword &&
+            ((initialProfile != null && initialProfile.password.isNotEmpty) ||
+                savedPassword.isNotEmpty));
+
+    if (hasAutoLogin) {
+      // Immediately hydrate remembered Home snapshot + Apps cache so launching
+      // the app avoids flashing Login while verification runs on an isolated
+      // candidate client. Notice `_client` is NOT given credentials until
+      // MaoFan verification succeeds, preventing early unverified RPCs.
+      _hydrateProfileCache(activeProfileId);
+      loggedIn = true;
+      autoConnecting = true;
+      initialized = true;
+      _bumpApp();
+      _bumpSnapshot();
+      _bumpApps();
+
+      final targetUrl =
+          isInitialDemo || (initialProfile != null && initialProfile.password.isNotEmpty)
+          ? initialProfile.normalizedBaseUrl
+          : host;
+      final targetUser =
+          isInitialDemo || (initialProfile != null && initialProfile.password.isNotEmpty)
+          ? initialProfile.username
+          : username;
+      final targetPass = isInitialDemo
+          ? 'demo'
+          : (initialProfile != null && initialProfile.password.isNotEmpty
+                ? initialProfile.password
+                : savedPassword);
+      final targetProfileId =
+          isInitialDemo || (initialProfile != null && initialProfile.password.isNotEmpty)
+          ? initialProfile.id
+          : null;
+
+      unawaited(
+        login(
+          baseUrl: targetUrl,
+          user: targetUser,
+          password: targetPass,
+          remember: true,
+          silent: true,
+          profileId: targetProfileId,
+          preserveShellOnTransientError: true,
+        ),
+      );
+      return;
+    }
+
+    initialized = true;
+    _bumpApp();
+  }
+
+  String _snapshotCacheKey(String profileId) =>
+      'snapshotCache_${profileId.isEmpty ? 'default' : profileId}';
+
+  String _appsCacheKey(String profileId) =>
+      'appsCache_${profileId.isEmpty ? 'default' : profileId}';
+
+  String _profileSecretKey(String profileId) => 'profile_sec_$profileId';
+
+  void _hydrateProfileCache(String profileId) {
+    final snapRaw = prefs.getString(_snapshotCacheKey(profileId));
+    if (snapRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(snapRaw);
+        if (decoded is Map) {
+          final cached = SnapshotResponse.fromJson(
+            Map<String, dynamic>.from(decoded),
+          );
+          _ingestSnapshot(cached, fromCache: true);
+        }
+      } catch (_) {}
+    }
+
+    final appsRaw = prefs.getString(_appsCacheKey(profileId));
+    if (appsRaw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(appsRaw);
+        if (decoded is Map) {
+          final m = Map<String, dynamic>.from(decoded);
+          if (m['openClash'] is Map) {
+            openClash = OpenClashSummary.fromJson(asMap(m['openClash']));
+          }
+          if (m['networkShare'] is Map) {
+            networkShare = NetworkShareState.fromJson(asMap(m['networkShare']));
+          }
+          if (m['proxyOutboundIp'] is Map) {
+            final p = ProxyOutboundIpInfo.fromJson(asMap(m['proxyOutboundIp']));
+            if (p.ip.isNotEmpty) proxyOutboundIp = p;
+          }
+          appsEverLoaded = true;
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _persistSnapshotCache(
+    Map<String, dynamic> raw, {
+    required String profileId,
+    bool force = false,
+  }) async {
+    if (_disposed) return;
+    final now = DateTime.now();
+    if (!force &&
+        _lastSnapshotCacheSavedAt != null &&
+        now.difference(_lastSnapshotCacheSavedAt!) <
+            const Duration(seconds: 15)) {
+      return;
+    }
+    _lastSnapshotCacheSavedAt = now;
+    try {
+      await prefs.setString(
+        _snapshotCacheKey(profileId),
+        jsonEncode(raw),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _persistAppsCache({required String profileId}) async {
+    if (_disposed) return;
+    try {
+      await prefs.setString(
+        _appsCacheKey(profileId),
+        jsonEncode({
+          'openClash': openClash.toJson(),
+          'networkShare': networkShare.toJson(),
+          if (proxyOutboundIp != null)
+            'proxyOutboundIp': proxyOutboundIp!.toJson(),
+        }),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearProfileCache(String profileId) async {
+    await prefs.remove(_snapshotCacheKey(profileId));
+    await prefs.remove(_appsCacheKey(profileId));
+  }
+
+  /// Loads saved profiles while isolating any malformed JSON items and merging
+  /// secrets stored in Android Keystore. Returns true when legacy plaintext
+  /// secrets were detected and need migration.
+  bool _loadSavedProfiles() {
+    final rawJson = prefs.getString('routerProfilesJson');
+    final parsed = <RouterProfile>[];
+    var hadPlaintextSecrets = false;
+    if (rawJson.isNotEmpty) {
+      try {
+        final list = jsonDecode(rawJson);
+        if (list is List) {
+          for (final item in list) {
+            if (item is! Map) continue;
+            try {
+              final map = Map<String, dynamic>.from(item);
+              final legacyPwd = asRawStr(map['password']) ?? '';
+              final legacyKey = asRawStr(map['sshPrivateKey']) ?? '';
+              final legacyPass = asRawStr(map['sshPassphrase']) ?? '';
+              if (legacyPwd.isNotEmpty ||
+                  legacyKey.isNotEmpty ||
+                  legacyPass.isNotEmpty) {
+                hadPlaintextSecrets = true;
+              }
+              var profile = RouterProfile.fromJson(map);
+              if (profile.id.isEmpty || profile.cleanHost.isEmpty) continue;
+              final secRaw = prefs.getSecret(_profileSecretKey(profile.id));
+              if (secRaw.isNotEmpty) {
+                try {
+                  final secMap = asMap(jsonDecode(secRaw));
+                  profile = profile.copyWith(
+                    password: secMap.containsKey('password')
+                        ? (asRawStr(secMap['password']) ?? '')
+                        : profile.password,
+                    sshPrivateKey: secMap.containsKey('sshPrivateKey')
+                        ? (asRawStr(secMap['sshPrivateKey']) ?? '')
+                        : profile.sshPrivateKey,
+                    sshPassphrase: secMap.containsKey('sshPassphrase')
+                        ? (asRawStr(secMap['sshPassphrase']) ?? '')
+                        : profile.sshPassphrase,
+                  );
+                } catch (_) {}
+              }
+              parsed.add(profile);
+            } catch (_) {
+              // Isolate single corrupt profile entry so valid profiles load.
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    activeProfileId = prefs.getString('activeProfileId');
+    if (parsed.isEmpty) {
+      final parsedAddr = RouterProfile.parseAddressUrl(host);
+      final cleanHost = parsedAddr.host.isEmpty ? '10.0.0.1' : parsedAddr.host;
+      final defaultProfile = RouterProfile(
+        id: 'router_default',
+        name: cleanHost,
+        host: cleanHost,
+        port: parsedAddr.port,
+        useHttps: parsedAddr.useHttps,
+        username: username,
+        password: savedPassword,
+        logoKey: 'router',
+        colorArgb: seedArgb,
+      );
+      parsed.add(defaultProfile);
+      activeProfileId = defaultProfile.id;
+    } else if (!parsed.any((e) => e.id == activeProfileId)) {
+      activeProfileId = parsed.first.id;
+    }
+
+    routerProfiles = parsed;
+    final active = activeProfile;
+    if (active != null && active.normalizedBaseUrl.isNotEmpty) {
+      host = active.normalizedBaseUrl;
+      username = active.username;
+      if (rememberPassword && active.password.isNotEmpty) {
+        savedPassword = active.password;
+      }
+    }
+    return hadPlaintextSecrets;
+  }
+
+  Future<void> _persistProfiles() async {
+    await prefs.setString(
+      'routerProfilesJson',
+      jsonEncode([
+        for (final p in routerProfiles) p.toJson(includeSecrets: false),
+      ]),
+    );
+    for (final p in routerProfiles) {
+      final hasSecrets =
+          p.password.isNotEmpty ||
+          p.sshPrivateKey.isNotEmpty ||
+          p.sshPassphrase.isNotEmpty;
+      if (hasSecrets) {
+        await prefs.setSecret(
+          _profileSecretKey(p.id),
+          jsonEncode({
+            'password': p.password,
+            'sshPrivateKey': p.sshPrivateKey,
+            'sshPassphrase': p.sshPassphrase,
+          }),
+        );
+      } else {
+        await prefs.removeSecret(_profileSecretKey(p.id));
+      }
+    }
+    await prefs.setString('activeProfileId', activeProfileId);
+    // Scrub legacy plaintext password from SharedPreferences and store only in Keystore.
+    await prefs.remove('password');
+    if (rememberPassword && savedPassword.isNotEmpty) {
+      await prefs.setSecret('fallback_password', savedPassword);
+    } else {
+      await prefs.removeSecret('fallback_password');
+    }
+  }
+
+  void _cancelAutoReconnect() {
+    _autoReconnectTimer?.cancel();
+    _autoReconnectTimer = null;
+    _autoReconnectAttempts = 0;
+  }
+
+  void _scheduleAutoReconnect({
+    required String baseUrl,
+    required String user,
+    required String password,
+    String? profileId,
+  }) {
+    if (_disposed || !loggedIn) return;
+    if (_autoReconnectAttempts >= 3) return;
+    final delays = [5, 10, 20];
+    final delaySec = delays[_autoReconnectAttempts.clamp(0, delays.length - 1)];
+    _autoReconnectAttempts++;
+    final scheduledGen = _sessionGen;
+    _autoReconnectTimer?.cancel();
+    _autoReconnectTimer = Timer(Duration(seconds: delaySec), () {
+      if (_disposed || _sessionGen != scheduledGen || !loggedIn || loggingIn) {
+        return;
+      }
+      unawaited(
+        login(
+          baseUrl: baseUrl,
+          user: user,
+          password: password,
+          remember: rememberPassword,
+          silent: true,
+          profileId: profileId,
+          preserveShellOnTransientError: true,
+        ),
+      );
+    });
+  }
+
+  Future<ActionResult> login({
+    required String baseUrl,
+    required String user,
+    required String password,
+    required bool remember,
+    bool silent = false,
+    String? profileId,
+    bool preserveShellOnTransientError = false,
+  }) async {
+    final normalizedHost = FormatUtils.normalizeBaseUrl(baseUrl);
+    final cleanUser = user.trim().isEmpty ? 'root' : user.trim();
+    loggingIn = true;
+    loginError = null;
+    if (!preserveShellOnTransientError) {
+      _bumpApp();
+    }
+
+    final existingProfile = profileId != null && profileId.isNotEmpty
+        ? _profileById(profileId)
+        : null;
+    String capturedTlsPin = existingProfile?.tlsCertSha256 ?? '';
+    final candidate = _createClientForProfile(
+      profileId: existingProfile?.id,
+      profile: existingProfile,
+      pinnedTlsSha256: capturedTlsPin,
+      onPinTlsFingerprint: (fp) {
+        capturedTlsPin = fp;
+        if (existingProfile != null) {
+          pinProfileTlsFingerprint(existingProfile.id, fp);
+        }
+      },
+    );
+
+    try {
+      await candidate.login(
+        baseUrl: normalizedHost,
+        username: cleanUser,
+        password: password,
+      );
+      // Single merged RPC on the isolated candidate client: verifies MaoFan
+      // plugin presence AND loads the full initial snapshot + history in ONE
+      // round-trip before exposing the session to any other store/UI RPC.
+      late final ({SnapshotResponse snapshot, Map<String, dynamic> raw}) initSnap;
+      try {
+        initSnap = await candidate.fetchSnapshotWithRaw(includeHistory: true);
+      } on UbusException catch (e) {
+        await candidate.logout();
+        if (e.code == 4 ||
+            e.code == 3 ||
+            e.message.contains('未找到接口对象 maofan') ||
+            e.message.contains('MaoFan')) {
+          throw const UbusException(UbusClient.maofanRequiredMessage, code: 4);
+        }
+        rethrow;
+      }
+
+      if (_disposed) {
+        candidate.dispose();
+        return (ok: false, message: '已取消');
+      }
+
+      _cancelAutoReconnect();
+      stopPolling();
+      _sessionGen++;
+
+      host = normalizedHost;
+      username = cleanUser;
+      rememberPassword = remember;
+      savedPassword = remember ? password : '';
+      await prefs.setString('host', host);
+      await prefs.setString('username', username);
+      await prefs.setBool('remember', remember);
+
+      _upsertProfileFromLogin(
+        normalizedHost: normalizedHost,
+        cleanUser: cleanUser,
+        password: password,
+        remember: remember,
+        preferredId: profileId,
+        pinnedTlsSha256: capturedTlsPin,
+      );
+      candidate.sshProfileProvider = () => _profileById(activeProfileId);
+
+      // Atomically swap active client and dispose the previous one.
+      final oldClient = _client;
+      _client = candidate;
+      if (!identical(oldClient, candidate)) {
+        unawaited(Future<void>.microtask(oldClient.dispose));
+      }
+
+      await _persistProfiles();
+
+      // Hydrate remembered Apps cache for this profile if not already loaded.
+      if (!appsEverLoaded) {
+        _hydrateProfileCache(activeProfileId);
+      }
+
+      loggedIn = true;
+      loggingIn = false;
+      autoConnecting = false;
+      lastError = null;
+      _historyBootstrapped = false;
+      rxSeries.clear();
+      txSeries.clear();
+      historyRevision++;
+      _ingestSnapshot(initSnap.snapshot);
+      lastUpdated = DateTime.now();
+      unawaited(
+        _persistSnapshotCache(
+          initSnap.raw,
+          profileId: activeProfileId,
+          force: true,
+        ),
+      );
+
+      _bumpProfiles();
+      _bumpApp();
+      _bumpSnapshot();
+      _bumpApps();
+
+      startPolling();
+      // Silently pre-warm Apps status & Proxy Outbound IP in background so
+      // Apps tab & Home's OpenClash card are always fresh without waiting!
+      unawaited(refreshApps());
+      return (ok: true, message: '已连接路由器');
+    } on UbusException catch (e) {
+      candidate.dispose();
+      loggingIn = false;
+      autoConnecting = false;
+      final isHardRejection =
+          e.authError ||
+          e.code == 4 ||
+          e.code == 3 ||
+          e.message.contains('MaoFan') ||
+          e.message.contains('证书指纹');
+      if (preserveShellOnTransientError && !isHardRejection) {
+        // Keep user inside RouterShell on transient LAN/Wi-Fi hiccup and
+        // schedule bounded background reconnect so live polling recovers.
+        lastError = e.toString();
+        _bumpSnapshot();
+        _scheduleAutoReconnect(
+          baseUrl: normalizedHost,
+          user: cleanUser,
+          password: password,
+          profileId: profileId,
+        );
+        return (ok: false, message: e.toString());
+      }
+      _cancelAutoReconnect();
+      if (isHardRejection) {
+        unawaited(_clearProfileCache(activeProfileId));
+      }
+      loggedIn = false;
+      loginError = silent && !isHardRejection ? null : e.toString();
+      _bumpApp();
+      return (ok: false, message: e.toString());
+    } catch (e) {
+      candidate.dispose();
+      loggingIn = false;
+      autoConnecting = false;
+      if (preserveShellOnTransientError) {
+        lastError = e.toString();
+        _bumpSnapshot();
+        _scheduleAutoReconnect(
+          baseUrl: normalizedHost,
+          user: cleanUser,
+          password: password,
+          profileId: profileId,
+        );
+        return (ok: false, message: e.toString());
+      }
+      _cancelAutoReconnect();
+      loggedIn = false;
+      loginError = silent ? null : e.toString();
+      _bumpApp();
+      return (ok: false, message: e.toString());
+    }
+  }
+
+  void _upsertProfileFromLogin({
+    required String normalizedHost,
+    required String cleanUser,
+    required String password,
+    required bool remember,
+    String? preferredId,
+    String pinnedTlsSha256 = '',
+  }) {
+    final parsed = RouterProfile.parseAddressUrl(normalizedHost);
+    final useHttps = parsed.useHttps;
+    final cleanHost = parsed.host.isNotEmpty ? parsed.host : normalizedHost;
+    final port = parsed.port;
+
+    var index = -1;
+    if (preferredId != null && preferredId.isNotEmpty) {
+      index = routerProfiles.indexWhere((e) => e.id == preferredId);
+    }
+    if (index < 0) {
+      index = routerProfiles.indexWhere(
+        (e) =>
+            e.cleanHost == cleanHost &&
+            e.effectivePort == port &&
+            e.useHttps == useHttps &&
+            e.username == cleanUser,
+      );
+    }
+    if (index >= 0) {
+      final existing = routerProfiles[index];
+      final updated = existing.copyWith(
+        host: cleanHost,
+        port: port,
+        useHttps: useHttps,
+        username: cleanUser,
+        password: remember ? password : '',
+        tlsCertSha256: pinnedTlsSha256.isNotEmpty
+            ? pinnedTlsSha256
+            : existing.tlsCertSha256,
+      );
+      final next = List<RouterProfile>.of(routerProfiles);
+      next[index] = updated;
+      routerProfiles = next;
+      activeProfileId = updated.id;
+    } else {
+      final id = 'router_${DateTime.now().microsecondsSinceEpoch}';
+      final created = RouterProfile(
+        id: id,
+        name: cleanHost,
+        host: cleanHost,
+        port: port,
+        useHttps: useHttps,
+        username: cleanUser,
+        password: remember ? password : '',
+        logoKey: 'router',
+        colorArgb: seedArgb,
+        tlsCertSha256: pinnedTlsSha256,
+      );
+      routerProfiles = [...routerProfiles, created];
+      activeProfileId = id;
+    }
+  }
+
+  Future<RouterProfile> saveRouterProfile(RouterProfile profile) async {
+    final cleanId = profile.id.isNotEmpty
+        ? profile.id
+        : 'router_${DateTime.now().microsecondsSinceEpoch}';
+    final normalized = profile.copyWith(
+      id: cleanId,
+      host: profile.cleanHost,
+      username: profile.username.trim().isEmpty ? 'root' : profile.username.trim(),
+    );
+    final next = List<RouterProfile>.of(routerProfiles);
+    final idx = next.indexWhere((e) => e.id == cleanId);
+    if (idx >= 0) {
+      next[idx] = normalized;
+    } else {
+      next.add(normalized);
+    }
+    routerProfiles = next;
+    if (activeProfileId.isEmpty) {
+      activeProfileId = cleanId;
+    }
+    if (cleanId == activeProfileId) {
+      host = normalized.normalizedBaseUrl;
+      username = normalized.username;
+      if (rememberPassword) {
+        savedPassword = normalized.password;
+        await prefs.setString('host', host);
+        await prefs.setString('username', username);
+      }
+      _client.updatePinnedTlsSha256(normalized.tlsCertSha256);
+      _bumpApp();
+    }
+    await _persistProfiles();
+    _bumpProfiles();
+    return normalized;
+  }
+
+  Future<RouterProfile> addDemoRouterProfile() async {
+    var name = '测试路由器';
+    var seq = 2;
+    while (routerProfiles.any((p) => p.name.trim() == name)) {
+      name = '测试路由器 $seq';
+      seq++;
+    }
+    final demo = RouterProfile.createDemo(name: name);
+    routerProfiles = [...routerProfiles, demo];
+    await _persistProfiles();
+    _bumpProfiles();
+    return demo;
+  }
+
+  /// Enters Test Mode directly (reusing an existing demo profile if present,
+  /// or creating one on demand) and switches straight into it.
+  Future<ActionResult> enterDemoMode() async {
+    RouterProfile? existing;
+    for (final p in routerProfiles) {
+      if (p.isDemo) {
+        existing = p;
+        break;
+      }
+    }
+    final target = existing ?? await addDemoRouterProfile();
+    return switchRouterProfile(target);
+  }
+
+  /// Resets all in-memory simulated router state for a demo profile back to
+  /// factory defaults and refreshes active views if currently selected.
+  Future<ActionResult> resetDemoRouterState(String profileId) async {
+    final profile = _profileById(profileId);
+    if (profile == null || !profile.isDemo) {
+      return (ok: false, message: '仅测试路由器支持重置模拟数据');
+    }
+    demoBackendFor(profile).reset();
+    await _clearProfileCache(profileId);
+    if (profileId == activeProfileId && loggedIn) {
+      _historyBootstrapped = false;
+      rxSeries.clear();
+      txSeries.clear();
+      historyRevision++;
+      maofanLatestRelease = null;
+      maofanUpdateCheckError = null;
+      await refreshSnapshot(includeHistory: true, showIndicator: true);
+      unawaited(refreshNetwork());
+      unawaited(refreshSystem());
+      unawaited(refreshApps());
+    }
+    return (ok: true, message: '已重置测试路由器模拟数据');
+  }
+
+  /// Moves the router profile from [oldIndex] to [newIndex] (already adjusted,
+  /// matching [SliverReorderableList.onReorderItem]).
+  Future<void> reorderRouterProfiles(int oldIndex, int newIndex) async {
+    if (routerProfiles.length <= 1) return;
+    if (oldIndex < 0 || oldIndex >= routerProfiles.length) return;
+    final targetIndex = newIndex.clamp(0, routerProfiles.length - 1);
+    if (oldIndex == targetIndex) return;
+    final next = List<RouterProfile>.of(routerProfiles);
+    final moved = next.removeAt(oldIndex);
+    next.insert(targetIndex, moved);
+    routerProfiles = next;
+    await _persistProfiles();
+    _bumpProfiles();
+  }
+
+  Future<ActionResult> deleteRouterProfile(String id) async {
+    if (routerProfiles.length <= 1) {
+      return (ok: false, message: '至少需要保留一个路由器配置');
+    }
+    if (id == activeProfileId) {
+      return (ok: false, message: '请先切换到其他路由器再删除当前项');
+    }
+    routerProfiles = [
+      for (final p in routerProfiles)
+        if (p.id != id) p,
+    ];
+    _demoBackends.remove(id);
+    await prefs.removeSecret(_profileSecretKey(id));
+    await _clearProfileCache(id);
+    await _persistProfiles();
+    _bumpProfiles();
+    return (ok: true, message: '已删除路由器配置');
+  }
+
+  Future<RouterConnectionTestResult> testRouterProfile(
+    RouterProfile profile,
+  ) async {
+    if (profile.isDemo) {
+      return const RouterConnectionTestResult(
+        ubusOk: true,
+        ubusMessage: '测试路由器本地模拟 · uBus + MaoFan 正常 (3ms)',
+        ubusLatencyMs: 3,
+        sshOk: true,
+        sshMessage: '模拟 SSH 终端就绪 (2ms)',
+        sshLatencyMs: 2,
+      );
+    }
+    final baseUrl = profile.normalizedBaseUrl;
+    if (baseUrl.isEmpty) {
+      return const RouterConnectionTestResult(
+        ubusOk: false,
+        ubusMessage: '请输入有效的路由器 IP 或域名',
+      );
+    }
+    final ubusRes = await _client.probeLogin(
+      baseUrl: baseUrl,
+      username: profile.username,
+      password: profile.password,
+      pinnedTlsSha256: profile.tlsCertSha256,
+      onPinTlsFingerprint: profile.id.isNotEmpty
+          ? (fp) => pinProfileTlsFingerprint(profile.id, fp)
+          : null,
+    );
+    ubusRes.client?.dispose();
+
+    String sshMsg = '';
+    bool sshOk = false;
+    int? sshLatency;
+    if (profile.sshAuthMode == SshAuthMode.privateKey ||
+        profile.password.isNotEmpty ||
+        profile.hasPrivateKey) {
+      final sshRes = await sshService.testConnection(profile);
+      sshOk = sshRes.ok;
+      sshMsg = sshRes.message;
+      sshLatency = sshRes.latencyMs;
+    }
+
+    return RouterConnectionTestResult(
+      ubusOk: ubusRes.ok,
+      ubusMessage: ubusRes.message,
+      ubusLatencyMs: ubusRes.latencyMs,
+      sshOk: sshOk,
+      sshMessage: sshMsg,
+      sshLatencyMs: sshLatency,
+    );
+  }
+
+  /// Seamlessly switches to [profile] without mutating the current active
+  /// client until the target router passes login + MaoFan verification.
+  Future<ActionResult> switchRouterProfile(RouterProfile profile) async {
+    final saved = await saveRouterProfile(profile);
+    if (loggedIn && !autoConnecting && saved.id == activeProfileId) {
+      final sameTarget = _client.baseUrl == saved.normalizedBaseUrl &&
+          _client.username == saved.username &&
+          _client.hasSession;
+      if (sameTarget) {
+        unawaited(refreshSnapshot(includeHistory: true, showIndicator: true));
+        return (
+          ok: true,
+          message:
+              '已更新并刷新 ${saved.name.isNotEmpty ? saved.name : saved.displayAddress}',
+        );
+      }
+    }
+
+    _pushBusy(true);
+    try {
+      final probe = await _client.probeLogin(
+        baseUrl: saved.normalizedBaseUrl,
+        username: saved.username,
+        password: saved.password,
+        demoBackend: saved.isDemo ? demoBackendFor(saved) : null,
+        pinnedTlsSha256: saved.tlsCertSha256,
+        onPinTlsFingerprint: (fp) => pinProfileTlsFingerprint(saved.id, fp),
+      );
+      if (!probe.ok || probe.client == null) {
+        return (
+          ok: false,
+          message: '切换失败，保留当前会话：${probe.message}',
+        );
+      }
+
+      if (_disposed) {
+        probe.client!.dispose();
+        return (ok: false, message: '已取消');
+      }
+
+      _cancelAutoReconnect();
+      stopPolling();
+      _sessionGen++;
+
+      final nextClient = probe.client!;
+      nextClient.sshService = sshService;
+      nextClient.sshProfileProvider = () => _profileById(saved.id);
+      final oldClient = _client;
+      _client = nextClient;
+      unawaited(Future<void>.microtask(oldClient.dispose));
+
+      activeProfileId = saved.id;
+      host = saved.normalizedBaseUrl;
+      username = saved.username;
+      savedPassword = rememberPassword ? saved.password : '';
+      await prefs.setString('host', host);
+      await prefs.setString('username', username);
+      await _persistProfiles();
+
+      // Clear stale runtime state from the previous router cleanly.
+      snapshot = null;
+      _clearClientItemsCache();
+      connections = null;
+      wifiConfigs = const [];
+      interfaces = const [];
+      upnpRules = const [];
+      upnpConfig = null;
+      services = const [];
+      syslog = const [];
+      openClash = const OpenClashSummary();
+      networkShare = const NetworkShareState();
+      proxyOutboundIp = null;
+      appsEverLoaded = false;
+      _lastProxyIpFetchAt = null;
+      routerPackages = const [];
+      packageMounts = const [];
+      realtimeStats = const RealtimeStatsSnapshot();
+      maofanInstalledVersion = '';
+      maofanLatestRelease = null;
+      maofanUpdateCheckError = null;
+      maofanUpdateBannerDismissed = false;
+      offloadNoticeDismissed = false;
+      _maofanAutoCheckedThisSession = false;
+      selectedWanName = null;
+      lastError = null;
+      _prevCpu = null;
+      _prevCounters = null;
+      _prevSnapshotTime = null;
+      _historyBootstrapped = false;
+      rxSeries.clear();
+      txSeries.clear();
+      historyRevision++;
+
+      // Immediately restore cached Home/Apps memory for the target router!
+      _hydrateProfileCache(activeProfileId);
+
+      loggedIn = true;
+      autoConnecting = false;
+      _bumpProfiles();
+      _bumpApp();
+      _bumpSnapshot();
+      _bumpNetwork();
+      _bumpSystem();
+      _bumpApps();
+
+      await refreshSnapshot(includeHistory: true);
+      startPolling();
+      unawaited(refreshApps());
+
+      final label = saved.name.trim().isNotEmpty
+          ? saved.name.trim()
+          : saved.displayAddress;
+      return (ok: true, message: '已切换到 $label');
+    } finally {
+      _pushBusy(false);
+    }
+  }
+
+  Future<void> logout({bool forgetPassword = false}) async {
+    _cancelAutoReconnect();
+    stopPolling();
+    _sessionGen++;
+    final oldClient = _client;
+    _client = _createClientForProfile(profileId: activeProfileId);
+    try {
+      await oldClient.logout();
+    } catch (_) {}
+    oldClient.dispose();
+
+    if (forgetPassword) {
+      savedPassword = '';
+      rememberPassword = false;
+      await prefs.setBool('remember', false);
+      await prefs.remove('password');
+      await prefs.removeSecret('fallback_password');
+      final idx = routerProfiles.indexWhere((p) => p.id == activeProfileId);
+      if (idx >= 0) {
+        final next = List<RouterProfile>.of(routerProfiles);
+        next[idx] = next[idx].copyWith(password: '');
+        routerProfiles = next;
+      }
+      await _persistProfiles();
+      _bumpProfiles();
+    }
+    loggedIn = false;
+    autoConnecting = false;
+    snapshot = null;
+    _clearClientItemsCache();
+    connections = null;
+    wifiConfigs = const [];
+    interfaces = const [];
+    upnpRules = const [];
+    upnpConfig = null;
+    services = const [];
+    syslog = const [];
+    openClash = const OpenClashSummary();
+    networkShare = const NetworkShareState();
+    proxyOutboundIp = null;
+    appsEverLoaded = false;
+    _lastProxyIpFetchAt = null;
+    routerPackages = const [];
+    packageMounts = const [];
+    realtimeStats = const RealtimeStatsSnapshot();
+    maofanInstalledVersion = '';
+    maofanLatestRelease = null;
+    maofanUpdateCheckError = null;
+    maofanUpdateBannerDismissed = false;
+    offloadNoticeDismissed = false;
+    _maofanAutoCheckedThisSession = false;
+    lastError = null;
+    _prevCpu = null;
+    _prevCounters = null;
+    _prevSnapshotTime = null;
+    _historyBootstrapped = false;
+    rxSeries.clear();
+    txSeries.clear();
+    historyRevision++;
+    _bumpApp();
+  }
+
+  void startPolling() {
+    _pollTimer?.cancel();
+    if (!loggedIn) return;
+    _pollTimer = Timer.periodic(Duration(seconds: refreshSeconds), (_) {
+      unawaited(refreshSnapshot(includeHistory: !_historyBootstrapped));
+    });
+    _syncConnectionsTimer();
+  }
+
+  void stopPolling() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _connTimer?.cancel();
+    _connTimer = null;
+  }
+
+  void setConnectionsTabActive(bool active) {
+    if (_connectionsActive == active) return;
+    _connectionsActive = active;
+    if (active && loggedIn) {
+      unawaited(refreshConnections());
+    } else if (!active) {
+      // Drop cached connection table when closed to keep heap lean.
+      connections = null;
+    }
+    _syncConnectionsTimer();
+  }
+
+  void _syncConnectionsTimer() {
+    _connTimer?.cancel();
+    _connTimer = null;
+    if (loggedIn && _connectionsActive && !connectionsPaused) {
+      _connTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+        unawaited(refreshConnections());
+      });
+    }
+  }
+
+  void setConnectionsPaused(bool paused) {
+    connectionsPaused = paused;
+    _syncConnectionsTimer();
+    _bumpConnections();
+  }
+
+  void setSelectedWan(String wanName) {
+    if (selectedWanName == wanName) return;
+    selectedWanName = wanName;
+    _bumpSnapshot();
+  }
+
+  Future<void> refreshSnapshot({
+    bool includeHistory = false,
+    bool showIndicator = false,
+  }) async {
+    if (!loggedIn || autoConnecting || _pollingNow || _disposed) return;
+    final gen = _sessionGen;
+    final profId = activeProfileId;
+    final activeClient = _client;
+    _pollingNow = true;
+    if (showIndicator) _pushBusy(true);
+    if (snapshot == null) {
+      loadingSnapshot = true;
+      _bumpSnapshot();
+    }
+    try {
+      final res = await activeClient.fetchSnapshotWithRaw(
+        includeHistory: includeHistory,
+      );
+      if (_disposed || gen != _sessionGen) return;
+      _ingestSnapshot(res.snapshot);
+      if (res.snapshot.update.version.isNotEmpty) {
+        maofanInstalledVersion = res.snapshot.update.version;
+      }
+      if (!_maofanAutoCheckedThisSession &&
+          res.snapshot.update.enabled &&
+          !activeClient.isMocked &&
+          !checkingMaofanUpdate) {
+        _maofanAutoCheckedThisSession = true;
+        unawaited(checkMaofanUpdate());
+      }
+      lastError = null;
+      lastUpdated = DateTime.now();
+      unawaited(_persistSnapshotCache(res.raw, profileId: profId));
+    } on UbusException catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      if ((e.code == 4 || e.code == 3) &&
+          (e.message.contains('maofan') || e.message.contains('MaoFan'))) {
+        stopPolling();
+        loggedIn = false;
+        loginError = UbusClient.maofanRequiredMessage;
+        unawaited(_clearProfileCache(profId));
+        _bumpApp();
+      } else {
+        lastError = e.toString();
+      }
+    } catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      lastError = e.toString();
+    } finally {
+      _pollingNow = false;
+      if (showIndicator) _pushBusy(false);
+      if (!_disposed && gen == _sessionGen) {
+        loadingSnapshot = false;
+        _bumpSnapshot();
+        if (wifiConfigs.isNotEmpty) {
+          _bumpNetwork();
+        }
+      }
+    }
+  }
+
+  void _ingestSnapshot(SnapshotResponse next, {bool fromCache = false}) {
+    final deltaCpu = FormatUtils.computeCpuPercent(_prevCpu, next.cpu);
+    if (deltaCpu != null) {
+      computedCpuPercent = deltaCpu;
+    }
+    _prevCpu = next.cpu;
+
+    RatePair rate = next.latestRate ?? RatePair.zero;
+    if (!fromCache &&
+        next.latestRate == null &&
+        _prevCounters != null &&
+        _prevSnapshotTime != null) {
+      final dt = next.time - _prevSnapshotTime!;
+      if (dt > 0) {
+        final dRx = math.max(0, next.counters.rx - _prevCounters!.rx);
+        final dTx = math.max(0, next.counters.tx - _prevCounters!.tx);
+        rate = RatePair(rx: dRx / dt, tx: dTx / dt);
+      }
+    }
+    _prevCounters = next.counters;
+    _prevSnapshotTime = next.time;
+    currentRate = rate;
+
+    if (!_historyBootstrapped && next.wanHistory.isNotEmpty) {
+      rxSeries.clear();
+      txSeries.clear();
+      final tail = next.wanHistory.length > _historyCap
+          ? next.wanHistory.sublist(next.wanHistory.length - _historyCap)
+          : next.wanHistory;
+      for (final pt in tail) {
+        rxSeries.add(pt.rx);
+        txSeries.add(pt.tx);
+      }
+      _historyBootstrapped = !fromCache;
+      historyRevision += tail.length + 1;
+    } else if (!fromCache) {
+      rxSeries.add(rate.rx);
+      txSeries.add(rate.tx);
+      if (rxSeries.length > _historyCap) {
+        rxSeries.removeAt(0);
+        txSeries.removeAt(0);
+      }
+      historyRevision++;
+    }
+
+    snapshot = next;
+    _clearClientItemsCache();
+    // Sync router board model/hostname back onto the active profile so Router
+    // List always displays the real device name.
+    final detectedModel = next.board.model.trim().isNotEmpty
+        ? next.board.model.trim()
+        : next.board.hostname.trim();
+    if (!fromCache && detectedModel.isNotEmpty) {
+      final idx = routerProfiles.indexWhere((p) => p.id == activeProfileId);
+      if (idx >= 0 && routerProfiles[idx].routerModel != detectedModel) {
+        final updated = List<RouterProfile>.of(routerProfiles);
+        updated[idx] = updated[idx].copyWith(routerModel: detectedModel);
+        routerProfiles = updated;
+        unawaited(_persistProfiles());
+        _bumpProfiles();
+      }
+    }
+  }
+
+  void _clearClientItemsCache() {
+    _clientItemsCacheSnapshot = null;
+    _clientItemsCache.clear();
+  }
+
+  List<ClientDisplayItem> buildClientItems({
+    required bool online,
+    ClientSortMode sortBy = ClientSortMode.rate,
+    bool descending = true,
+    bool todayPeriod = false,
+  }) {
+    final s = snapshot;
+    if (s == null) return const [];
+    if (!identical(_clientItemsCacheSnapshot, s)) {
+      _clientItemsCache.clear();
+      _clientItemsCacheSnapshot = s;
+    }
+    final cacheKey = (online, sortBy, descending, todayPeriod);
+    final cached = _clientItemsCache[cacheKey];
+    if (cached != null) return cached;
+
+    final raw = online ? s.clients : s.offlineClients;
+    final items = raw.map((c) {
+      final key = c.mac.toLowerCase();
+      final rateEntry = s.accounting.rates[key];
+      final periodTot = s.accounting.totals[key] ?? ByteTotals.zero;
+      final todayTot = s.accounting.today[key] ?? ByteTotals.zero;
+      final daily7 = s.accounting.dailyByMac[key] ?? const <ByteTotals>[];
+      return ClientDisplayItem(
+        client: c,
+        rxRate: online ? (rateEntry?.rx ?? 0) : 0,
+        txRate: online ? (rateEntry?.tx ?? 0) : 0,
+        periodTotals: periodTot,
+        todayTotals: todayTot,
+        liveHistory: rateEntry?.history ?? const [],
+        daily7: daily7,
+      );
+    }).toList(growable: false);
+
+    int cmpDir(int v) => descending ? -v : v;
+
+    items.sort((a, b) {
+      int primary;
+      switch (sortBy) {
+        case ClientSortMode.rate:
+          primary = a.totalRate.compareTo(b.totalRate);
+          if (primary == 0) {
+            primary = (todayPeriod ? a.todayTotals.total : a.periodTotals.total)
+                .compareTo(
+                  todayPeriod ? b.todayTotals.total : b.periodTotals.total,
+                );
+          }
+          return cmpDir(primary);
+        case ClientSortMode.traffic:
+          final at = todayPeriod ? a.todayTotals.total : a.periodTotals.total;
+          final bt = todayPeriod ? b.todayTotals.total : b.periodTotals.total;
+          primary = at.compareTo(bt);
+          if (primary == 0) primary = a.totalRate.compareTo(b.totalRate);
+          return cmpDir(primary);
+        case ClientSortMode.active:
+          if (online) {
+            primary = a.client.conns.compareTo(b.client.conns);
+            if (primary == 0) primary = a.totalRate.compareTo(b.totalRate);
+          } else {
+            primary = (a.client.lastSeen ?? 0).compareTo(
+              b.client.lastSeen ?? 0,
+            );
+          }
+          return cmpDir(primary);
+        case ClientSortMode.name:
+          final nameCmp = a.client.name.toLowerCase().compareTo(
+            b.client.name.toLowerCase(),
+          );
+          return descending ? nameCmp : -nameCmp;
+        case ClientSortMode.signal:
+          final sa = a.client.signal ?? (a.client.isWifi ? -120 : 10);
+          final sb = b.client.signal ?? (b.client.isWifi ? -120 : 10);
+          primary = sa.compareTo(sb);
+          return cmpDir(primary);
+        case ClientSortMode.ip:
+          final ipCmp = FormatUtils.compareIp(a.client.ip, b.client.ip);
+          return descending ? ipCmp : -ipCmp;
+      }
+    });
+    final frozen = List<ClientDisplayItem>.unmodifiable(items);
+    if (_clientItemsCache.length >= 6) {
+      _clientItemsCache.clear();
+    }
+    _clientItemsCache[cacheKey] = frozen;
+    return frozen;
+  }
+
+  // ==================== Connections ====================
+
+  void updateConnectionFilters({
+    String? ip,
+    String? proto,
+    String? state,
+    String? q,
+  }) {
+    if (ip != null) connFilterIp = ip;
+    if (proto != null) connFilterProto = proto;
+    if (state != null) connFilterState = state;
+    if (q != null) connFilterQuery = q;
+    _bumpConnections();
+    unawaited(refreshConnections());
+  }
+
+  Future<void> refreshConnections({bool showIndicator = false}) async {
+    if (!loggedIn || autoConnecting || _pollingConnNow || _disposed) return;
+    final gen = _sessionGen;
+    final activeClient = _client;
+    _pollingConnNow = true;
+    if (showIndicator) _pushBusy(true);
+    if (connections == null) {
+      loadingConnections = true;
+      _bumpConnections();
+    }
+    try {
+      final res = await activeClient.fetchConnections(
+        ip: connFilterIp,
+        proto: connFilterProto == 'all' ? '' : connFilterProto,
+        state: connFilterState == 'all' ? '' : connFilterState,
+        q: connFilterQuery,
+        limit: 120,
+      );
+      if (_disposed || gen != _sessionGen) return;
+      connections = res;
+    } on UbusException catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      if ((e.code == 4 || e.code == 3) &&
+          (e.message.contains('maofan') || e.message.contains('MaoFan'))) {
+        stopPolling();
+        loggedIn = false;
+        loginError = UbusClient.maofanRequiredMessage;
+        _bumpApp();
+      } else {
+        lastError = e.toString();
+      }
+    } catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      lastError = e.toString();
+    } finally {
+      _pollingConnNow = false;
+      if (showIndicator) _pushBusy(false);
+      if (!_disposed && gen == _sessionGen) {
+        loadingConnections = false;
+        _bumpConnections();
+      }
+    }
+  }
+
+  // ==================== Network (Wireless / Interfaces / UPnP) ====================
+
+  Future<void> refreshNetwork({bool showIndicator = false}) async {
+    if (!loggedIn || autoConnecting || _disposed) return;
+    final gen = _sessionGen;
+    final activeClient = _client;
+    final prevWifi = wifiConfigs;
+    final prevIfaces = interfaces;
+    final prevUpnp = upnpConfig;
+    loadingNetwork = true;
+    networkError = null;
+    if (showIndicator) _pushBusy(true);
+    _bumpNetwork();
+    try {
+      final results = await Future.wait<Object?>([
+        activeClient
+            .fetchWifiConfigs(snapshot?.radios ?? const [])
+            .catchError((_) => prevWifi),
+        activeClient.fetchNetworkInterfaces().catchError((_) => prevIfaces),
+        activeClient.fetchUpnpRules().catchError((_) => const <UpnpRule>[]),
+        activeClient
+            .fetchUpnpConfig()
+            .catchError((_) => prevUpnp ?? const UpnpConfig()),
+      ]);
+      if (_disposed || gen != _sessionGen) return;
+      wifiConfigs = results[0]! as List<WifiConfigItem>;
+      interfaces = results[1]! as List<NetworkInterfaceDetail>;
+      upnpRules = results[2]! as List<UpnpRule>;
+      upnpConfig = results[3] as UpnpConfig?;
+    } catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      networkError = e.toString();
+    } finally {
+      if (showIndicator) _pushBusy(false);
+      if (!_disposed && gen == _sessionGen) {
+        loadingNetwork = false;
+        _bumpNetwork();
+      }
+    }
+  }
+
+  Future<void> refreshUpnpOnly({bool showIndicator = false}) async {
+    if (!loggedIn || autoConnecting || _disposed) return;
+    final gen = _sessionGen;
+    final activeClient = _client;
+    final prevUpnp = upnpConfig;
+    if (showIndicator) _pushBusy(true);
+    try {
+      final results = await Future.wait<Object?>([
+        activeClient.fetchUpnpRules().catchError((_) => const <UpnpRule>[]),
+        activeClient
+            .fetchUpnpConfig()
+            .catchError((_) => prevUpnp ?? const UpnpConfig()),
+      ]);
+      if (_disposed || gen != _sessionGen) return;
+      upnpRules = results[0]! as List<UpnpRule>;
+      upnpConfig = results[1] as UpnpConfig?;
+    } finally {
+      if (showIndicator) _pushBusy(false);
+      if (!_disposed && gen == _sessionGen) {
+        _bumpNetwork();
+      }
+    }
+  }
+
+  // ==================== System (Services & Logs) ====================
+
+  Future<void> refreshSystem({bool showIndicator = false}) async {
+    if (!loggedIn || autoConnecting || _disposed) return;
+    final gen = _sessionGen;
+    final activeClient = _client;
+    loadingSystem = true;
+    systemError = null;
+    if (showIndicator) _pushBusy(true);
+    _bumpSystem();
+    try {
+      final results = await Future.wait<Object?>([
+        activeClient.fetchServices(),
+        activeClient
+            .fetchSystemLog(lines: 100)
+            .catchError((_) => const <SyslogEntry>[]),
+      ]);
+      if (_disposed || gen != _sessionGen) return;
+      services = results[0]! as List<RouterService>;
+      final rawLog = results[1]! as List<SyslogEntry>;
+      syslog = rawLog.length > _maxSyslogEntries
+          ? rawLog.sublist(rawLog.length - _maxSyslogEntries)
+          : rawLog;
+    } catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      systemError = e.toString();
+    } finally {
+      if (showIndicator) _pushBusy(false);
+      if (!_disposed && gen == _sessionGen) {
+        loadingSystem = false;
+        _bumpSystem();
+      }
+    }
+  }
+
+  // ==================== Apps (OpenClash & Network Share) ====================
+
+  Future<void> refreshApps({
+    bool showIndicator = false,
+    bool forceVersionProbe = false,
+  }) async {
+    if (!loggedIn || autoConnecting || _disposed) return;
+    final gen = _sessionGen;
+    final profId = activeProfileId;
+    final activeClient = _client;
+    loadingApps = true;
+    appsError = null;
+    if (showIndicator) _pushBusy(true);
+    _bumpApps();
+    try {
+      final svcs = await activeClient.fetchServices();
+      if (_disposed || gen != _sessionGen) return;
+      services = svcs;
+      final res = await Future.wait<Object>([
+        activeClient.fetchOpenClashSummary(
+          svcs,
+          previous: openClash,
+          forceVersionProbe: forceVersionProbe,
+        ),
+        activeClient.fetchNetworkShareState(svcs),
+      ]);
+      if (_disposed || gen != _sessionGen) return;
+      openClash = res[0] as OpenClashSummary;
+      networkShare = res[1] as NetworkShareState;
+      appsEverLoaded = true;
+      unawaited(_persistAppsCache(profileId: profId));
+      if (openClash.running &&
+          (dashboardCards.contains(DashboardCardId.openclash) ||
+              proxyOutboundIp == null)) {
+        unawaited(refreshProxyOutboundIp());
+      }
+    } catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      appsError = e.toString();
+    } finally {
+      if (showIndicator) _pushBusy(false);
+      if (!_disposed && gen == _sessionGen) {
+        loadingApps = false;
+        _bumpApps();
+      }
+    }
+  }
+
+  /// Probes the active outbound proxy IP & GeoIP metadata (non-blocking,
+  /// cached for 45s) for Home's OpenClash card.
+  Future<void> refreshProxyOutboundIp({bool force = false}) async {
+    if (loadingProxyIp || _disposed) return;
+    final now = DateTime.now();
+    if (!force &&
+        _lastProxyIpFetchAt != null &&
+        now.difference(_lastProxyIpFetchAt!) < const Duration(seconds: 45)) {
+      return;
+    }
+    if (activeDemoBackend != null) {
+      proxyOutboundIp = activeDemoBackend!.getDemoProxyOutboundIp();
+      _lastProxyIpFetchAt = DateTime.now();
+      _bumpApps();
+      return;
+    }
+    if (proxyIpFetcher == null && _client.isMocked) return;
+    final gen = _sessionGen;
+    final profId = activeProfileId;
+    loadingProxyIp = true;
+    _bumpApps();
+    try {
+      final info = proxyIpFetcher != null
+          ? await proxyIpFetcher!()
+          : await _fetchGeoIpDirect();
+      if (_disposed || gen != _sessionGen) return;
+      if (info != null && info.ip.isNotEmpty) {
+        proxyOutboundIp = info;
+        _lastProxyIpFetchAt = DateTime.now();
+        unawaited(_persistAppsCache(profileId: profId));
+      }
+    } catch (_) {
+    } finally {
+      loadingProxyIp = false;
+      if (!_disposed && gen == _sessionGen) {
+        _bumpApps();
+      }
+    }
+  }
+
+  Future<ProxyOutboundIpInfo?> _fetchGeoIpDirect() async {
+    const endpoints = [
+      'https://api.ip.sb/geoip',
+      'https://ipwho.is/',
+      'https://ipinfo.io/json',
+    ];
+    final http = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 3)
+      ..idleTimeout = const Duration(seconds: 4);
+    try {
+      for (final url in endpoints) {
+        HttpClientRequest? req;
+        try {
+          req = await http
+              .getUrl(Uri.parse(url))
+              .timeout(const Duration(seconds: 3));
+          req.headers.set(HttpHeaders.userAgentHeader, 'MyWRT/1.5');
+          req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+          final resp = await req.close().timeout(const Duration(seconds: 4));
+          if (resp.statusCode != 200) {
+            await resp.drain<void>();
+            continue;
+          }
+          final body = await resp
+              .transform(utf8.decoder)
+              .join()
+              .timeout(const Duration(seconds: 4));
+          final m = asMap(jsonDecode(body));
+          final ip = asStr(m['ip']) ?? '';
+          if (ip.isEmpty) continue;
+          final cc =
+              asStr(m['country_code']) ??
+              asStr(m['countryCode']) ??
+              asStr(m['country']) ??
+              '';
+          final country =
+              asStr(m['country']) ?? asStr(m['country_name']) ?? cc;
+          final city = asStr(m['city']) ?? asStr(m['region']) ?? '';
+          final connMap = asMap(m['connection']);
+          final org =
+              asStr(m['organization']) ??
+              asStr(m['org']) ??
+              asStr(m['isp']) ??
+              asStr(connMap['org']) ??
+              asStr(connMap['isp']) ??
+              '';
+          return ProxyOutboundIpInfo(
+            ip: ip,
+            countryCode: cc.length <= 3 ? cc.toUpperCase() : '',
+            country: country,
+            city: city,
+            org: org,
+            updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+          );
+        } on TimeoutException {
+          try {
+            req?.abort();
+          } catch (_) {}
+          continue;
+        } catch (_) {
+          continue;
+        }
+      }
+    } finally {
+      http.close(force: true);
+    }
+    return null;
+  }
+
+  Future<ActionResult> controlNetworkShare(String action) async {
+    final backend = networkShare.backend;
+    if (backend == NetworkShareBackend.none) {
+      return (ok: false, message: '未检测到网络共享服务');
+    }
+    try {
+      await client.controlService(backend.uciConfig, action);
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      await refreshApps();
+      final label = switch (action) {
+        'start' => '启动',
+        'stop' => '停止',
+        'restart' => '重启',
+        _ => action,
+      };
+      return (ok: true, message: '${backend.label} 网络共享已$label');
+    } catch (e) {
+      return (ok: false, message: '网络共享操作失败：$e');
+    }
+  }
+
+  Future<ActionResult> saveNetworkShareGlobals({
+    required String workgroup,
+    required String description,
+    required String interfaceName,
+    required bool allowLegacyProtocols,
+  }) async {
+    final backend = networkShare.backend;
+    if (backend == NetworkShareBackend.none) {
+      return (ok: false, message: '未检测到网络共享服务');
+    }
+    try {
+      await client.saveNetworkShareGlobals(
+        backend: backend,
+        section: networkShare.globalSection,
+        workgroup: workgroup,
+        description: description,
+        interfaceName: interfaceName,
+        allowLegacyProtocols: allowLegacyProtocols,
+      );
+      await refreshApps();
+      return (ok: true, message: '网络共享全局设置已保存');
+    } catch (e) {
+      return (ok: false, message: '保存失败：$e');
+    }
+  }
+
+  Future<ActionResult> saveNetworkShareItem(NetworkShareItem item) async {
+    final backend = networkShare.backend;
+    if (backend == NetworkShareBackend.none) {
+      return (ok: false, message: '未检测到网络共享服务');
+    }
+    try {
+      await client.saveNetworkShareItem(backend: backend, item: item);
+      await refreshApps();
+      return (ok: true, message: '共享目录 ${item.name} 已保存');
+    } catch (e) {
+      return (ok: false, message: '保存共享目录失败：$e');
+    }
+  }
+
+  Future<ActionResult> deleteNetworkShareItem(
+    String section,
+    String name,
+  ) async {
+    final backend = networkShare.backend;
+    if (backend == NetworkShareBackend.none) {
+      return (ok: false, message: '未检测到网络共享服务');
+    }
+    try {
+      await client.deleteNetworkShareItem(backend: backend, section: section);
+      await refreshApps();
+      return (ok: true, message: '已删除共享目录 $name');
+    } catch (e) {
+      return (ok: false, message: '删除共享目录失败：$e');
+    }
+  }
+
+  Future<ActionResult> controlOpenClash(String action) async {
+    final gen = _sessionGen;
+    try {
+      await _client.controlService('openclash', action);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      if (!_disposed && gen == _sessionGen) {
+        await refreshApps(forceVersionProbe: action != 'stop');
+      }
+      if (action == 'start' || action == 'restart') {
+        Future<void>.delayed(const Duration(seconds: 2), () {
+          if (!_disposed && gen == _sessionGen) {
+            unawaited(refreshProxyOutboundIp(force: true));
+          }
+        });
+      }
+      final label = switch (action) {
+        'start' => '启动',
+        'stop' => '停止',
+        'restart' => '重启',
+        _ => action,
+      };
+      return (ok: true, message: 'OpenClash 已$label');
+    } catch (e) {
+      return (ok: false, message: 'OpenClash 操作失败：$e');
+    }
+  }
+
+  // ==================== Actions ====================
+
+  Future<ActionResult> triggerNatTest() async {
+    try {
+      final res = await client.startNatTest();
+      if (res.started) {
+        unawaited(refreshSnapshot());
+        return (ok: true, message: '已启动 NAT 探测');
+      }
+      return (ok: false, message: res.reason ?? 'NAT 探测正在进行中');
+    } catch (e) {
+      return (ok: false, message: e.toString());
+    }
+  }
+
+  Future<ActionResult> saveDeviceMeta({
+    required String mac,
+    required String name,
+    required String icon,
+    String access = 'auto',
+  }) async {
+    try {
+      final res = await client.saveDevice(
+        mac: mac,
+        name: name,
+        icon: icon,
+        access: access,
+      );
+      if (res.ok) {
+        await refreshSnapshot();
+        return (ok: true, message: '已保存设备信息');
+      }
+      return (ok: false, message: res.error ?? '保存失败');
+    } catch (e) {
+      return (ok: false, message: e.toString());
+    }
+  }
+
+  Future<StaticIpResponse> loadStaticIp(String mac) => client.getStaticIp(mac);
+
+  Future<ActionResult> saveStaticIp({
+    required String mac,
+    required String action,
+    String ip = '',
+    String name = '',
+    String gatewayMode = 'inherit',
+    String dnsMode = 'inherit',
+    String dns = '',
+  }) async {
+    try {
+      final res = await client.saveStaticIp(
+        mac: mac,
+        action: action,
+        ip: ip,
+        name: name,
+        gatewayMode: gatewayMode,
+        dnsMode: dnsMode,
+        dns: dns,
+      );
+      if (res.ok) {
+        await refreshSnapshot();
+        return (
+          ok: true,
+          message: action == 'delete' ? '已解除静态 IP 绑定' : '静态 IP 已应用',
+        );
+      }
+      return (ok: false, message: res.error ?? '操作失败');
+    } catch (e) {
+      return (ok: false, message: e.toString());
+    }
+  }
+
+  Future<ActionResult> kickClient(ClientInfo c) async {
+    try {
+      final radios = (snapshot?.radios ?? const [])
+          .where((r) => c.wireless == null || r.band == c.wireless!.band)
+          .map((r) => r.device)
+          .toList();
+      final targets = radios.isNotEmpty
+          ? radios
+          : (snapshot?.radios ?? const []).map((r) => r.device).toList();
+      await client.kickWirelessClient(c.mac, targets);
+      await refreshSnapshot();
+      return (ok: true, message: '已断开 ${c.name}');
+    } catch (e) {
+      return (ok: false, message: '断开失败：$e');
+    }
+  }
+
+  Future<ActionResult> wakeClient(ClientInfo c) async {
+    try {
+      await client.wakeOnLan(c.mac);
+      return (ok: true, message: '已发送唤醒包至 ${c.name}');
+    } catch (e) {
+      return (ok: false, message: '唤醒失败：$e');
+    }
+  }
+
+  Future<ActionResult> toggleWifi(WifiConfigItem item, bool enabled) async {
+    try {
+      await client.toggleWifiInterface(item.ifaceSection, !enabled);
+      await refreshNetwork();
+      await refreshSnapshot();
+      return (ok: true, message: '${item.ssid} 已${enabled ? '开启' : '关闭'}');
+    } catch (e) {
+      return (ok: false, message: '无线切换失败：$e');
+    }
+  }
+
+  Future<ActionResult> updateWifi({
+    required WifiConfigItem item,
+    required String ssid,
+    required String key,
+    required String encryption,
+    required bool disabled,
+    required bool hidden,
+    required String channel,
+    required String htmode,
+    required String country,
+    required String txpower,
+  }) async {
+    try {
+      await client.saveWifiConfig(
+        ifaceSection: item.ifaceSection,
+        deviceSection: item.deviceSection,
+        ssid: ssid,
+        key: key,
+        encryption: encryption,
+        disabled: disabled,
+        hidden: hidden,
+        channel: channel,
+        htmode: htmode,
+        country: country,
+        txpower: txpower,
+      );
+      await refreshNetwork();
+      await refreshSnapshot();
+      return (ok: true, message: '无线配置已保存');
+    } catch (e) {
+      return (ok: false, message: '保存失败：$e');
+    }
+  }
+
+  Future<ActionResult> controlInterface(String name, String action) async {
+    try {
+      await client.controlInterface(name, action);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await refreshNetwork();
+      await refreshSnapshot();
+      final label = switch (action) {
+        'up' => '启动',
+        'down' => '断开',
+        'renew' => '续租',
+        _ => '重连',
+      };
+      return (ok: true, message: '接口 $name 已$label');
+    } catch (e) {
+      return (ok: false, message: '接口操作失败：$e');
+    }
+  }
+
+  Future<ActionResult> saveInterfaceConfig({
+    required String name,
+    required InterfaceUciConfig config,
+  }) async {
+    try {
+      await client.saveInterfaceConfig(name: name, config: config);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      await refreshNetwork();
+      await refreshSnapshot();
+      return (ok: true, message: '接口 $name 配置已应用');
+    } catch (e) {
+      return (ok: false, message: '保存接口失败：$e');
+    }
+  }
+
+  Future<ActionResult> removeUpnpRule(UpnpRule rule) async {
+    try {
+      await client.deleteUpnpRule(rule.num);
+      await refreshUpnpOnly();
+      return (ok: true, message: '已删除映射 ${rule.proto}:${rule.extPort}');
+    } catch (e) {
+      return (ok: false, message: '删除失败：$e');
+    }
+  }
+
+  Future<ActionResult> saveUpnpConfig(UpnpConfig config) async {
+    try {
+      await client.saveUpnpConfig(config);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await refreshUpnpOnly();
+      return (ok: true, message: 'UPnP 配置已应用');
+    } catch (e) {
+      return (ok: false, message: 'UPnP 配置保存失败：$e');
+    }
+  }
+
+  Future<ActionResult> addUpnpPermRule({
+    required String action,
+    required String extPorts,
+    required String intAddr,
+    required String intPorts,
+    String comment = '',
+  }) async {
+    try {
+      await client.addUpnpPermRule(
+        action: action,
+        extPorts: extPorts,
+        intAddr: intAddr,
+        intPorts: intPorts,
+        comment: comment,
+      );
+      await refreshUpnpOnly();
+      return (ok: true, message: '已添加访问控制规则');
+    } catch (e) {
+      return (ok: false, message: '添加规则失败：$e');
+    }
+  }
+
+  Future<ActionResult> deleteUpnpPermRule(String section) async {
+    try {
+      await client.deleteUpnpPermRule(section);
+      await refreshUpnpOnly();
+      return (ok: true, message: '已删除访问控制规则');
+    } catch (e) {
+      return (ok: false, message: '删除规则失败：$e');
+    }
+  }
+
+  Future<ActionResult> controlService(String name, String action) async {
+    try {
+      await client.controlService(name, action);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      await refreshSystem();
+      return (ok: true, message: '服务 $name 已执行 $action');
+    } catch (e) {
+      return (ok: false, message: '服务操作失败：$e');
+    }
+  }
+
+  Future<String> fetchMaofanWifiQuery() => _client.fetchMaofanWifiQuery();
+
+  Future<ActionResult> saveMaofanWifiQuery(String mode) async {
+    final res = await _client.saveMaofanWifiQuery(mode);
+    if (res.ok) {
+      unawaited(refreshSnapshot(includeHistory: false));
+      return (ok: true, message: '无线查询方式已保存');
+    }
+    return (ok: false, message: res.error ?? '无线查询方式保存失败');
+  }
+
+  Future<ActionResult> saveMaofanSettings({
+    required String wan,
+    required String navLayout,
+    required String tempLayout,
+    required String brandTitle,
+    required String wallpaperMode,
+    required bool updateCheck,
+  }) async {
+    try {
+      final res = await client.saveSettings(
+        wan: wan,
+        navLayout: navLayout,
+        tempLayout: tempLayout,
+        brandTitle: brandTitle,
+        wallpaperMode: wallpaperMode,
+        updateCheck: updateCheck,
+      );
+      if (res.ok) {
+        await refreshSnapshot();
+        return (
+          ok: true,
+          message: res.restarted ? '配置已保存并重启采集器' : '配置已保存',
+        );
+      }
+      return (ok: false, message: res.error ?? '保存失败');
+    } catch (e) {
+      return (ok: false, message: e.toString());
+    }
+  }
+
+  Future<ActionResult> rebootRouter() async {
+    try {
+      await client.rebootRouter();
+      return (ok: true, message: '已发送重启指令');
+    } catch (e) {
+      return (ok: false, message: '重启失败：$e');
+    }
+  }
+
+  // ==================== Appearance & App Prefs ====================
+
+  Future<void> setSeedArgb(int argb) async {
+    if (seedArgb == argb) return;
+    seedArgb = argb;
+    await prefs.setInt('seedArgb', argb);
+    _bumpApp();
+  }
+
+  Future<void> setThemeModeKey(String mode) async {
+    if (themeModeKey == mode) return;
+    themeModeKey = mode;
+    await prefs.setString('themeMode', mode);
+    _bumpApp();
+  }
+
+  Future<void> setColorStyleKey(String style) async {
+    if (colorStyleKey == style) return;
+    colorStyleKey = style;
+    await prefs.setString('colorStyle', style);
+    _bumpApp();
+  }
+
+  Future<void> setGlassQualityKey(String quality) async {
+    if (glassQualityKey == quality) return;
+    glassQualityKey = quality;
+    await prefs.setString('glassQuality', quality);
+    _bumpApp();
+  }
+
+  Future<void> setPureBlack(bool value) async {
+    if (pureBlack == value) return;
+    pureBlack = value;
+    await prefs.setBool('pureBlack', value);
+    _bumpApp();
+  }
+
+  Future<void> setRefreshSeconds(int seconds) async {
+    final clamped = seconds.clamp(2, 15);
+    if (refreshSeconds == clamped) return;
+    refreshSeconds = clamped;
+    await prefs.setInt('refreshSeconds', refreshSeconds);
+    startPolling();
+    _bumpApp();
+  }
+
+  List<DashboardCardId> get availableDashboardCards => [
+    for (final id in DashboardCardId.values)
+      if (!dashboardCards.contains(id)) id,
+  ];
+
+  void setDashboardEditing(bool editing) {
+    if (dashboardEditing == editing) return;
+    dashboardEditing = editing;
+    dashboardLayoutRevision.value++;
+  }
+
+  Future<void> _saveDashboardCards() async {
+    await prefs.setString(
+      'dashboardCards',
+      dashboardCards.map((e) => e.key).join(','),
+    );
+  }
+
+  Future<void> addDashboardCard(DashboardCardId id) async {
+    if (dashboardCards.contains(id)) return;
+    dashboardCards = [...dashboardCards, id];
+    dashboardLayoutRevision.value++;
+    await _saveDashboardCards();
+    if (id == DashboardCardId.openclash && loggedIn) {
+      if (!appsEverLoaded) {
+        unawaited(refreshApps());
+      } else if (openClash.running) {
+        unawaited(refreshProxyOutboundIp());
+      }
+    }
+  }
+
+  Future<void> removeDashboardCard(DashboardCardId id) async {
+    if (!dashboardCards.contains(id)) return;
+    dashboardCards = [
+      for (final c in dashboardCards)
+        if (c != id) c,
+    ];
+    dashboardLayoutRevision.value++;
+    await _saveDashboardCards();
+  }
+
+  Future<void> moveDashboardCard(
+    DashboardCardId dragged,
+    DashboardCardId target,
+  ) async {
+    if (dragged == target) return;
+    final from = dashboardCards.indexOf(dragged);
+    final to = dashboardCards.indexOf(target);
+    if (from < 0 || to < 0) return;
+    final next = List<DashboardCardId>.of(dashboardCards);
+    final item = next.removeAt(from);
+    next.insert(to, item);
+    dashboardCards = next;
+    dashboardLayoutRevision.value++;
+    await _saveDashboardCards();
+  }
+
+  Future<void> resetDashboardCards() async {
+    dashboardCards = List<DashboardCardId>.of(DashboardCardId.defaultOrder);
+    dashboardLayoutRevision.value++;
+    await _saveDashboardCards();
+  }
+
+  void setClientSort(ClientSortMode mode, {bool? ascending}) {
+    if (ascending != null) {
+      clientSortMode = mode;
+      clientSortAsc = ascending;
+    } else if (clientSortMode == mode) {
+      clientSortAsc = !clientSortAsc;
+    } else {
+      clientSortMode = mode;
+      clientSortAsc = mode == ClientSortMode.name || mode == ClientSortMode.ip;
+    }
+    clientsFilterRevision.value++;
+  }
+
+  void setClientSortAsc(bool ascending) {
+    if (clientSortAsc == ascending) return;
+    clientSortAsc = ascending;
+    clientsFilterRevision.value++;
+  }
+
+  void setClientStatusFilter(String status) {
+    if (clientStatusFilter == status) return;
+    clientStatusFilter = status;
+    clientsFilterRevision.value++;
+  }
+
+  void setClientAccessFilter(String access) {
+    if (clientAccessFilter == access) return;
+    clientAccessFilter = access;
+    clientsFilterRevision.value++;
+  }
+
+  void setClientCategoryFilter(String category) {
+    if (clientCategoryFilter == category) return;
+    clientCategoryFilter = category;
+    clientsFilterRevision.value++;
+  }
+
+  void setClientGroupByCategory(bool grouped) {
+    if (clientGroupByCategory == grouped) return;
+    clientGroupByCategory = grouped;
+    clientsFilterRevision.value++;
+  }
+
+  Future<void> refreshRealtimeStats({
+    String? ifaceDevice,
+    String? wirelessDevice,
+    bool showIndicator = false,
+  }) async {
+    if (!loggedIn || autoConnecting || _disposed) return;
+    final gen = _sessionGen;
+    final activeClient = _client;
+    loadingRealtimeStats = true;
+    realtimeStatsError = null;
+    if (showIndicator) _pushBusy(true);
+    _bumpRealtime();
+    try {
+      final nextStats = await activeClient.fetchRealtimeStatsSnapshot(
+        ifaceDevice: ifaceDevice ?? realtimeStats.selectedInterface,
+        wirelessDevice:
+            wirelessDevice ?? realtimeStats.selectedWirelessDevice,
+      );
+      if (_disposed || gen != _sessionGen) return;
+      realtimeStats = nextStats;
+    } catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      realtimeStatsError = e.toString();
+    } finally {
+      if (showIndicator) _pushBusy(false);
+      if (!_disposed && gen == _sessionGen) {
+        loadingRealtimeStats = false;
+        _bumpRealtime();
+      }
+    }
+  }
+
+  Future<void> refreshPackages({
+    bool includeAvailable = true,
+    bool showIndicator = false,
+  }) async {
+    if (!loggedIn || autoConnecting || _disposed) return;
+    final gen = _sessionGen;
+    final activeClient = _client;
+    loadingPackages = true;
+    packagesError = null;
+    if (showIndicator) _pushBusy(true);
+    _bumpPackages();
+    try {
+      final mountsFuture = activeClient.fetchMountPoints();
+      final pkgsFuture = activeClient.fetchRouterPackages(
+        includeAvailable: includeAvailable,
+      );
+      final mounts = await mountsFuture;
+      final pkgsRes = await pkgsFuture;
+      if (_disposed || gen != _sessionGen) return;
+      packageMounts = mounts;
+      packageBackend = pkgsRes.backend;
+      routerPackages = pkgsRes.packages;
+    } catch (e) {
+      if (_disposed || gen != _sessionGen) return;
+      packagesError = e.toString();
+    } finally {
+      if (showIndicator) _pushBusy(false);
+      if (!_disposed && gen == _sessionGen) {
+        loadingPackages = false;
+        _bumpPackages();
+      }
+    }
+  }
+
+  // ==================== MaoFan 1.2.0 Online Update ====================
+
+  static int compareSemver(String a, String b) {
+    List<int> parse(String s) {
+      final cleaned = s.trim().replaceFirst(RegExp(r'^[vV]'), '');
+      final main = cleaned.split(RegExp(r'[-+]')).first;
+      return main
+          .split('.')
+          .map((part) => int.tryParse(part.trim()) ?? 0)
+          .toList();
+    }
+
+    final pa = parse(a);
+    final pb = parse(b);
+    final len = math.max(pa.length, pb.length);
+    for (var i = 0; i < len; i++) {
+      final va = i < pa.length ? pa[i] : 0;
+      final vb = i < pb.length ? pb[i] : 0;
+      if (va != vb) return va.compareTo(vb);
+    }
+    return 0;
+  }
+
+  /// Checks both the installed MaoFan version on the router and the latest
+  /// release metadata from `snapshot.update.url` (default
+  /// `https://mao.fan/openwrt/theme/latest.json`, with GitHub Releases fallback).
+  Future<({
+    bool ok,
+    String installedVersion,
+    MaofanReleaseInfo? release,
+    bool hasUpdate,
+    String message,
+  })> checkMaofanUpdate() async {
+    if (!loggedIn || _disposed) {
+      return (
+        ok: false,
+        installedVersion: maofanInstalledVersion,
+        release: maofanLatestRelease,
+        hasUpdate: false,
+        message: '未连接到路由器',
+      );
+    }
+    final gen = _sessionGen;
+    final activeClient = _client;
+    checkingMaofanUpdate = true;
+    maofanUpdateCheckError = null;
+    _bumpSnapshot();
+
+    try {
+      String installed = snapshot?.update.version.trim() ?? '';
+      if (installed.isEmpty) {
+        installed = await activeClient.detectMaofanInstalledVersion();
+      }
+      if (_disposed || gen != _sessionGen) {
+        return (
+          ok: false,
+          installedVersion: installed,
+          release: null,
+          hasUpdate: false,
+          message: '会话已切换',
+        );
+      }
+      if (installed.isNotEmpty) {
+        maofanInstalledVersion = installed;
+      }
+
+      final primaryUrl = (snapshot?.update.url.trim().isNotEmpty ?? false)
+          ? snapshot!.update.url.trim()
+          : 'https://mao.fan/openwrt/theme/latest.json';
+      final release = activeDemoBackend != null
+          ? activeDemoBackend!.getDemoMaofanRelease()
+          : await _fetchMaofanReleaseMetadata(primaryUrl);
+      if (_disposed || gen != _sessionGen) {
+        return (
+          ok: false,
+          installedVersion: maofanInstalledVersion,
+          release: null,
+          hasUpdate: false,
+          message: '会话已切换',
+        );
+      }
+      if (release == null || release.version.isEmpty) {
+        maofanUpdateCheckError = '无法获取最新版本信息，请检查网络连接';
+        return (
+          ok: false,
+          installedVersion: maofanInstalledVersion,
+          release: null,
+          hasUpdate: false,
+          message: maofanUpdateCheckError!,
+        );
+      }
+      maofanLatestRelease = release;
+      final hasUpdate =
+          maofanInstalledVersion.isEmpty ||
+          compareSemver(release.version, maofanInstalledVersion) > 0;
+      return (
+        ok: true,
+        installedVersion: maofanInstalledVersion,
+        release: release,
+        hasUpdate: hasUpdate,
+        message: hasUpdate
+            ? '发现新版本 v${release.version}'
+            : '当前已是最新版本 v$maofanInstalledVersion',
+      );
+    } catch (e) {
+      maofanUpdateCheckError = '检查更新失败：$e';
+      return (
+        ok: false,
+        installedVersion: maofanInstalledVersion,
+        release: maofanLatestRelease,
+        hasUpdate: false,
+        message: maofanUpdateCheckError!,
+      );
+    } finally {
+      if (!_disposed && gen == _sessionGen) {
+        checkingMaofanUpdate = false;
+        _bumpSnapshot();
+      }
+    }
+  }
+
+  Future<MaofanReleaseInfo?> _fetchMaofanReleaseMetadata(
+    String primaryUrl,
+  ) async {
+    const githubFallback =
+        'https://api.github.com/repos/huladabang/luci-theme-maofan/releases/latest';
+    final urls = <String>[
+      primaryUrl,
+      if (primaryUrl != 'https://mao.fan/openwrt/theme/latest.json')
+        'https://mao.fan/openwrt/theme/latest.json',
+      githubFallback,
+    ];
+    final http = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..idleTimeout = const Duration(seconds: 6);
+    try {
+      for (final url in urls) {
+        HttpClientRequest? req;
+        try {
+          req = await http
+              .getUrl(Uri.parse(url))
+              .timeout(const Duration(seconds: 5));
+          req.headers.set(HttpHeaders.userAgentHeader, 'MyWRT/1.5');
+          req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+          final resp = await req.close().timeout(const Duration(seconds: 8));
+          if (resp.statusCode != 200) {
+            await resp.drain<void>();
+            continue;
+          }
+          final body = await resp
+              .transform(utf8.decoder)
+              .join()
+              .timeout(const Duration(seconds: 8));
+          final m = asMap(jsonDecode(body));
+          if (m.isEmpty) continue;
+          if (url == githubFallback) {
+            final tag = (asStr(m['tag_name']) ?? '')
+                .replaceFirst(RegExp(r'^[vV]'), '');
+            if (tag.isEmpty) continue;
+            final rawBody = asStr(m['body']) ?? '';
+            final notes = rawBody
+                .split('\n')
+                .map((l) => l.trim().replaceFirst(RegExp(r'^[-*•]\s*'), ''))
+                .where((l) => l.isNotEmpty)
+                .take(8)
+                .toList();
+            return MaofanReleaseInfo(
+              version: tag,
+              date: (asStr(m['published_at']) ?? '').split('T').first,
+              notes: notes,
+              releaseUrl:
+                  asStr(m['html_url']) ??
+                  'https://github.com/huladabang/luci-theme-maofan/releases',
+              installCmd: MaofanReleaseInfo.defaultInstallCmd,
+            );
+          }
+          final parsed = MaofanReleaseInfo.fromJson(m);
+          if (parsed.version.isNotEmpty) return parsed;
+        } on TimeoutException {
+          try {
+            req?.abort();
+          } catch (_) {}
+          continue;
+        } catch (_) {
+          continue;
+        }
+      }
+    } finally {
+      http.close(force: true);
+    }
+    return null;
+  }
+
+  Future<({
+    bool ok,
+    bool started,
+    bool running,
+    bool unsupported,
+    String message,
+  })> startMaofanUpgrade({
+    bool useMirror = true,
+    String target = '',
+  }) => _client.startMaofanUpgrade(useMirror: useMirror, target: target);
+
+  Future<MaofanUpgradeStatus> fetchMaofanUpgradeStatus() =>
+      _client.fetchMaofanUpgradeStatus();
+
+  /// Fallback upgrade over SSH for routers running MaoFan `< 1.2.0` that do
+  /// not yet expose `maofan.upgrade_start`.
+  Future<ActionResult> runMaofanSshUpgrade({
+    bool useMirror = true,
+    String? installCmd,
+  }) async {
+    if (activeDemoBackend != null) {
+      await startMaofanUpgrade(useMirror: useMirror, target: '1.2.1');
+      unawaited(refreshSnapshot(includeHistory: false));
+      return (ok: true, message: '测试路由器模拟 SSH 升级已启动');
+    }
+    final profile = activeProfile;
+    if (profile == null ||
+        (profile.password.isEmpty && !profile.hasPrivateKey)) {
+      return (ok: false, message: '请先在路由器配置中设置密码或 SSH 私钥');
+    }
+    final cmd = (installCmd != null && installCmd.trim().isNotEmpty)
+        ? installCmd.trim()
+        : (useMirror
+              ? MaofanReleaseInfo.defaultInstallCmd
+              : MaofanReleaseInfo.directInstallCmd);
+    try {
+      final res = await sshService.runCommand(
+        profile,
+        cmd,
+        timeout: const Duration(seconds: 120),
+      );
+      if (res.ok) {
+        unawaited(refreshSnapshot(includeHistory: false));
+        return (
+          ok: true,
+          message: res.stdout.trim().isNotEmpty
+              ? 'SSH 升级执行完成'
+              : 'MaoFan 升级脚本已执行完成',
+        );
+      }
+      final err = res.stderr.trim().isNotEmpty
+          ? res.stderr.trim()
+          : res.stdout.trim();
+      return (
+        ok: false,
+        message: 'SSH 升级失败 (exit ${res.exitCode})：${err.isEmpty ? '请检查网络与权限' : err}',
+      );
+    } catch (e) {
+      return (ok: false, message: 'SSH 升级异常：$e');
+    }
+  }
+
+  void trimPackagesMemory() {
+    if (routerPackages.isEmpty && packageMounts.isEmpty) return;
+    routerPackages = const [];
+    packageMounts = const [];
+    _bumpPackages();
+  }
+
+  void trimConnectionsMemory() {
+    if (connections == null) return;
+    connections = null;
+    _bumpConnections();
+  }
+
+  void trimRealtimeStatsMemory() {
+    if (realtimeStats.loadPoints.isEmpty &&
+        realtimeStats.interfacePoints.isEmpty &&
+        realtimeStats.wirelessPoints.isEmpty &&
+        realtimeStats.conntrackPoints.isEmpty) {
+      return;
+    }
+    realtimeStats = const RealtimeStatsSnapshot();
+    _bumpRealtime();
+  }
+
+  void trimSystemLogsMemory() {
+    if (syslog.isEmpty) return;
+    syslog = const [];
+    _bumpSystem();
+  }
+
+  /// Releases reconstructible secondary buffers in response to OS memory
+  /// pressure (`WidgetsBindingObserver.didHaveMemoryPressure`) without
+  /// disrupting the active Home/Clients session.
+  void handleMemoryPressure() {
+    if (_disposed) return;
+    _clearClientItemsCache();
+    if (!_connectionsActive) {
+      trimConnectionsMemory();
+    }
+    trimRealtimeStatsMemory();
+    trimSystemLogsMemory();
+    trimPackagesMemory();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _sessionGen++;
+    _cancelAutoReconnect();
+    stopPolling();
+    if (identical(SshService.onPinHostKey, pinProfileSshHostKey)) {
+      SshService.onPinHostKey = null;
+    }
+    _client.dispose();
+    appRevision.dispose();
+    snapshotRevision.dispose();
+    connectionsRevision.dispose();
+    networkRevision.dispose();
+    systemRevision.dispose();
+    appsRevision.dispose();
+    dashboardLayoutRevision.dispose();
+    clientsFilterRevision.dispose();
+    profilesRevision.dispose();
+    realtimeRevision.dispose();
+    packagesRevision.dispose();
+    busyNotifier.dispose();
+    super.dispose();
+  }
+}

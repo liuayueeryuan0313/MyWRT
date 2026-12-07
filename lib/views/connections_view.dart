@@ -1,0 +1,531 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/icons/icons.dart' as ui;
+import 'package:prism_ui/prism_ui.dart' as ui;
+
+import '../data/format_utils.dart';
+import '../data/models.dart';
+import '../data/router_store.dart';
+import '../ui/app_icons.dart';
+import '../ui/dashboard_chrome.dart';
+
+/// Secondary page for live conntrack inspection (entered via Dashboard zoom or
+/// Client detail). Uses lazy SliverPrismList + FloatingFootBar + ContextMenuRegion.
+class ConnectionsPage extends StatefulWidget {
+  const ConnectionsPage({super.key, required this.store, this.initialIp});
+
+  final RouterStore store;
+  final String? initialIp;
+
+  @override
+  State<ConnectionsPage> createState() => _ConnectionsPageState();
+}
+
+class _ConnectionsPageState extends State<ConnectionsPage> {
+  late final TextEditingController _searchCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialIp != null) {
+      widget.store.connFilterIp = widget.initialIp!;
+      widget.store.connFilterProto = 'all';
+      widget.store.connFilterState = 'all';
+      widget.store.connFilterQuery = '';
+    }
+    _searchCtrl = TextEditingController(text: widget.store.connFilterQuery);
+    // Defer initial poll slightly so the OpenContainer zoom animation finishes at 120fps.
+    Future<void>.delayed(const Duration(milliseconds: 220), () {
+      if (mounted) widget.store.setConnectionsTabActive(true);
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.store.setConnectionsTabActive(false);
+    Future.microtask(widget.store.trimConnectionsMemory);
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  List<ui.PopupMenuItem> _buildMenuItems() {
+    final store = widget.store;
+    return [
+      ui.PopupMenuItem(
+        label: '协议筛选',
+        glyph: AppIcons.filter,
+        subItems: [
+          for (final p in const [
+            ('all', '全部协议'),
+            ('tcp', 'TCP'),
+            ('udp', 'UDP'),
+          ])
+            ui.PopupMenuItem(
+              label: p.$2,
+              checked: store.connFilterProto == p.$1,
+              onPressed: () => store.updateConnectionFilters(proto: p.$1),
+            ),
+        ],
+      ),
+      ui.PopupMenuItem(
+        label: '连接状态',
+        glyph: AppIcons.connections,
+        subItems: [
+          for (final s in const [
+            ('all', '全部状态'),
+            ('established', '已建立'),
+            ('closing', '关闭中'),
+          ])
+            ui.PopupMenuItem(
+              label: s.$2,
+              checked: store.connFilterState == s.$1,
+              onPressed: () => store.updateConnectionFilters(state: s.$1),
+            ),
+        ],
+      ),
+      ui.PopupMenuItem(
+        label: '重置筛选',
+        glyph: AppIcons.reset,
+        section: const ui.PopupMenuSection(),
+        onPressed: () {
+          _searchCtrl.clear();
+          store.updateConnectionFilters(
+            ip: '',
+            proto: 'all',
+            state: 'all',
+            q: '',
+          );
+        },
+      ),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    return ui.PrismScaffold(
+      bar: RouterScaffoldBar(
+        showBack: true,
+        title: const Text('实时连接'),
+        listenable: store.connectionsRevision,
+        loading: store.busyNotifier,
+        pillActionsBuilder: (_) => [
+          ui.IconButton(
+            tooltip: store.connectionsPaused ? '继续刷新' : '暂停刷新',
+            onPressed: () =>
+                store.setConnectionsPaused(!store.connectionsPaused),
+            icon: ui.GlyphIcon(
+              store.connectionsPaused ? AppIcons.play : AppIcons.pause,
+              size: 19,
+            ),
+          ),
+          BarRefreshIconButton(
+            busy: store.busyNotifier,
+            onPressed: () =>
+                unawaited(store.refreshConnections(showIndicator: true)),
+          ),
+        ],
+        menuItemsBuilder: _buildMenuItems,
+      ),
+      body: ListenableBuilder(
+        listenable: store.connectionsRevision,
+        builder: (context, _) => _buildBody(context, store),
+      ),
+    );
+  }
+
+  Widget _buildBody(BuildContext context, RouterStore store) {
+    final data = store.connections;
+    final cs = context.colorScheme;
+    final topPad = MediaQuery.paddingOf(context).top;
+
+    if (data == null && store.loadingConnections) {
+      return Padding(
+        padding: EdgeInsets.only(top: topPad),
+        child: const DashboardSkeletonList(),
+      );
+    }
+
+    final summary = data?.summary ?? const ConnectionsSummary();
+    final entries = data?.entries ?? const <ConnectionEntry>[];
+
+    return ui.FloatingFootBar(
+      bar: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          spacing: 12,
+          children: [
+            StatusPill(
+              label: store.connectionsPaused ? '已暂停' : '实时 3s',
+              tone: store.connectionsPaused
+                  ? StatusTone.warning
+                  : StatusTone.success,
+              showDot: true,
+            ),
+            Text(
+              '${data?.matched ?? 0} / ${summary.total}',
+              style: ui.AppTextStyle.footnote
+                  .of(context, emphasized: true)
+                  .toTabular,
+            ),
+            ui.TonalButton(
+              size: ui.TonalButtonSize.compact,
+              glyph: store.connectionsPaused ? AppIcons.play : AppIcons.pause,
+              label: store.connectionsPaused ? '继续' : '暂停',
+              onPressed: () =>
+                  store.setConnectionsPaused(!store.connectionsPaused),
+            ),
+          ],
+        ),
+      ),
+      body: CustomScrollView(
+        slivers: [
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(16, topPad + 8, 16, 12),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 12,
+                children: [
+                  DashboardCard(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 10,
+                      children: [
+                        ui.ProportionBar(
+                          segments: [
+                            (value: summary.tcp, color: cs.primary),
+                            (value: summary.udp, color: cs.success),
+                            (value: summary.other, color: cs.warning),
+                          ],
+                        ),
+                        Row(
+                          spacing: 8,
+                          children: [
+                            Expanded(
+                              child: _ConnStatTile(
+                                label: 'TCP',
+                                value: '${summary.tcp}',
+                                dotColor: cs.primary,
+                              ),
+                            ),
+                            Expanded(
+                              child: _ConnStatTile(
+                                label: 'UDP',
+                                value: '${summary.udp}',
+                                dotColor: cs.success,
+                              ),
+                            ),
+                            Expanded(
+                              child: _ConnStatTile(
+                                label: '其他',
+                                value: '${summary.other}',
+                                dotColor: cs.warning,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  DashboardCard(
+                    padding: const EdgeInsets.all(12),
+                    radius: 24,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 8,
+                      children: [
+                        Row(
+                          spacing: 8,
+                          children: [
+                            Expanded(
+                              child: ui.SegmentedControl<String>(
+                                size: ui.TonalButtonSize.compact,
+                                stretches: true,
+                                value: store.connFilterProto,
+                                segments: const [
+                                  ('all', '全部'),
+                                  ('tcp', 'TCP'),
+                                  ('udp', 'UDP'),
+                                ],
+                                onChanged: (v) =>
+                                    store.updateConnectionFilters(proto: v),
+                              ),
+                            ),
+                            if (store.connFilterState != 'all')
+                              StatusPill(
+                                label: store.connFilterState == 'established'
+                                    ? '已建立'
+                                    : '关闭中',
+                                tone: StatusTone.info,
+                                onPressed: () => store.updateConnectionFilters(
+                                  state: 'all',
+                                ),
+                              ),
+                          ],
+                        ),
+                        ui.SearchField(
+                          controller: _searchCtrl,
+                          hintText: '搜索 IP / 端口 / 设备 / 服务',
+                          fill: ui.SurfaceLevel.block.colorOf(cs),
+                          onChanged: (v) =>
+                              store.updateConnectionFilters(q: v),
+                        ),
+                        if ((data?.devices ?? const []).isNotEmpty)
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              spacing: 6,
+                              children: [
+                                ui.Chip(
+                                  label: '全部设备',
+                                  selected: store.connFilterIp.isEmpty,
+                                  onPressed: () =>
+                                      store.updateConnectionFilters(ip: ''),
+                                ),
+                                for (final dev in data!.devices.take(12))
+                                  ui.Chip(
+                                    label: '${dev.name} (${dev.count})',
+                                    selected:
+                                        store.connFilterIp ==
+                                        (dev.isRouter ? '__router__' : dev.ip),
+                                    onPressed: () {
+                                      final key = dev.isRouter
+                                          ? '__router__'
+                                          : dev.ip;
+                                      store.updateConnectionFilters(
+                                        ip: store.connFilterIp == key
+                                            ? ''
+                                            : key,
+                                      );
+                                    },
+                                  ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (entries.isEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              sliver: SliverToBoxAdapter(
+                child: DashboardCard(
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 36,
+                    horizontal: 20,
+                  ),
+                  child: Column(
+                    spacing: 8,
+                    children: [
+                      ui.GlyphIcon(
+                        AppIcons.connections,
+                        size: 28,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      Text(
+                        '暂无匹配连接',
+                        style: ui.AppTextStyle.subheadline
+                            .of(context)
+                            .copyWith(color: cs.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 96),
+              sliver: ui.SliverPrismList(
+                itemCount: entries.length,
+                gap: 8,
+                estimatedItemExtent: 74,
+                addAutomaticKeepAlives: false,
+                itemBuilder: (context, index) => _ConnectionRow(
+                  entry: entries[index],
+                  onFilterDevice: (ip) =>
+                      store.updateConnectionFilters(ip: ip),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConnStatTile extends StatelessWidget {
+  const _ConnStatTile({
+    required this.label,
+    required this.value,
+    required this.dotColor,
+  });
+
+  final String label;
+  final String value;
+  final Color dotColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    return DashboardBlock(
+      radius: 14,
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
+      child: Row(
+        spacing: 4,
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+          ),
+          Text(
+            label,
+            style: ui.AppTextStyle.caption2
+                .of(context, emphasized: true)
+                .copyWith(color: cs.onSurfaceVariant),
+          ),
+          Expanded(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerRight,
+              child: Text(
+                value,
+                style: ui.AppTextStyle.subheadline
+                    .of(context, emphasized: true)
+                    .toTabular,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ConnectionRow extends StatelessWidget {
+  const _ConnectionRow({required this.entry, required this.onFilterDevice});
+
+  final ConnectionEntry entry;
+  final ValueChanged<String> onFilterDevice;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    final dst = entry.dstPort != null
+        ? '${entry.dstIp}:${entry.dstPort}'
+        : entry.dstIp;
+    final src = entry.srcPort != null
+        ? '${entry.srcIp}:${entry.srcPort}'
+        : entry.srcIp;
+    final stateTone = switch (entry.stateGroup) {
+      'established' => StatusTone.success,
+      'closing' => StatusTone.warning,
+      _ => StatusTone.muted,
+    };
+
+    return ui.ContextMenuRegion(
+      menuBuilder: (_) => [
+        ui.PopupMenuItem(
+          label: '复制目标地址',
+          glyph: ui.Glyphs.copy,
+          onPressed: () => copyWithToast(context, '目标地址', dst),
+        ),
+        ui.PopupMenuItem(
+          label: '复制源地址',
+          glyph: ui.Glyphs.copy,
+          onPressed: () => copyWithToast(context, '源地址', src),
+        ),
+        ui.PopupMenuItem(
+          label: '仅看该设备连接',
+          glyph: AppIcons.devices,
+          onPressed: () =>
+              onFilterDevice(entry.isRouter ? '__router__' : entry.srcIp),
+        ),
+      ],
+      child: DashboardCard(
+        radius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        onPressed: () => copyWithToast(context, '目标地址', dst),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 5,
+          children: [
+            Row(
+              spacing: 6,
+              children: [
+                ui.TonalChip(
+                  label: entry.proto.toUpperCase(),
+                  color: entry.proto == 'tcp'
+                      ? cs.primaryContainer
+                      : entry.proto == 'udp'
+                      ? cs.successContainer
+                      : ui.SurfaceLevel.inset.colorOf(cs),
+                  foregroundColor: entry.proto == 'tcp'
+                      ? cs.onPrimaryContainer
+                      : entry.proto == 'udp'
+                      ? cs.onSuccessContainer
+                      : cs.onSurfaceVariant,
+                ),
+                if (entry.service != null)
+                  ui.TonalChip(
+                    label: entry.service!,
+                    color: ui.SurfaceLevel.block.colorOf(cs),
+                    foregroundColor: cs.onSurface,
+                  ),
+                Expanded(
+                  child: Text(
+                    entry.deviceName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ui.AppTextStyle.footnote.of(
+                      context,
+                      emphasized: true,
+                    ),
+                  ),
+                ),
+                StatusPill(label: entry.state, tone: stateTone),
+              ],
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '$src → $dst',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ui.AppTextStyle.caption1
+                        .of(context)
+                        .toTabular
+                        .copyWith(
+                          color: cs.onSurfaceVariant,
+                          fontFamily: 'monospace',
+                        ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  entry.bytes > 0
+                      ? '${FormatUtils.formatBytes(entry.bytes)} · ${entry.timeout}s'
+                      : '${entry.timeout}s',
+                  style: ui.AppTextStyle.caption2
+                      .of(context)
+                      .toTabular
+                      .copyWith(color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

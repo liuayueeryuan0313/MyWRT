@@ -1,0 +1,787 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:prism_ui/icons/icons.dart' as ui;
+import 'package:prism_ui/prism_ui.dart' as ui;
+
+import 'data/format_utils.dart';
+import 'data/models.dart';
+import 'data/router_store.dart';
+import 'ui/app_icons.dart';
+import 'ui/dashboard_chrome.dart';
+import 'ui/localizations.dart';
+import 'ui/perf_utils.dart';
+import 'views/apps_view.dart';
+import 'views/clients_view.dart';
+import 'views/config_view.dart';
+import 'views/dashboard_view.dart';
+import 'views/login_view.dart';
+import 'views/packages_view.dart';
+import 'views/router_manager_sheet.dart';
+import 'views/settings_view.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const MaofanRouterApp());
+}
+
+class MaofanRouterApp extends StatefulWidget {
+  const MaofanRouterApp({super.key, this.store});
+
+  final RouterStore? store;
+
+  @override
+  State<MaofanRouterApp> createState() => _MaofanRouterAppState();
+}
+
+class _MaofanRouterAppState extends State<MaofanRouterApp>
+    with WidgetsBindingObserver {
+  late final RouterStore _store = widget.store ?? RouterStore();
+  late final bool _ownsStore = widget.store == null;
+
+  // Cached ThemeData so background snapshot ticks never re-run HCT color math
+  // or trigger ThemeCrossFade snapshots.
+  (int, String, bool)? _cachedThemeKey;
+  late ui.ThemeData _lightTheme;
+  late ui.ThemeData _darkTheme;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _ensureThemes();
+    if (!_store.initialized) {
+      unawaited(_store.init());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    if (_ownsStore) {
+      _store.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_store.loggedIn) return;
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_store.refreshSnapshot());
+      _store.startPolling();
+    } else if (state == AppLifecycleState.paused) {
+      _store.stopPolling();
+    }
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    _store.handleMemoryPressure();
+    PaintingBinding.instance.imageCache.clear();
+  }
+
+  void _ensureThemes() {
+    final key = (_store.seedArgb, _store.colorStyleKey, _store.pureBlack);
+    if (_cachedThemeKey == key) return;
+    _cachedThemeKey = key;
+    final lightScheme = ui.ColorScheme.fromSeed(
+      seedColor: _store.seedColor,
+      brightness: Brightness.light,
+      style: _store.colorStyle,
+    );
+    final baseDarkScheme = ui.ColorScheme.fromSeed(
+      seedColor: _store.seedColor,
+      brightness: Brightness.dark,
+      style: _store.colorStyle,
+    );
+    final darkScheme = _store.pureBlack
+        ? baseDarkScheme.toPureBlack(true)
+        : baseDarkScheme;
+    _lightTheme = ui.ThemeData(colorScheme: lightScheme);
+    // Keep bottom sheets cleanly elevated above dark / pureBlack surfaces
+    // matching FlClash's visual separation.
+    _darkTheme = ui.ThemeData(
+      colorScheme: darkScheme,
+      elevatedColorScheme: baseDarkScheme.elevated,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _store.appRevision,
+      builder: (context, _) {
+        _ensureThemes();
+        return ui.PrismApp(
+          title: 'MyWRT',
+          debugShowCheckedModeBanner: false,
+          theme: _lightTheme,
+          darkTheme: _darkTheme,
+          themeMode: _store.themeMode,
+          liquidGlass: _store.liquidGlassQuality,
+          locale: const Locale('zh', 'CN'),
+          supportedLocales: const [Locale('zh', 'CN')],
+          localizationsDelegates: const [
+            MaofanLocalizationsDelegate(),
+            GlobalWidgetsLocalizations.delegate,
+          ],
+          builder: (context, child) {
+            final size = MediaQuery.sizeOf(context);
+            return ui.ViewScope(
+              size: size,
+              isMobile: size.width < 700,
+              child: ui.KeyboardInsetHold(child: child!),
+            );
+          },
+          home: !_store.initialized
+              ? const ui.Surface(
+                  child: Center(child: ui.ActivityIndicator.page()),
+                )
+              : !_store.loggedIn
+              ? LoginView(store: _store)
+              : RouterShell(store: _store),
+        );
+      },
+    );
+  }
+}
+
+class RouterShell extends StatefulWidget {
+  const RouterShell({super.key, required this.store});
+
+  final RouterStore store;
+
+  @override
+  State<RouterShell> createState() => _RouterShellState();
+}
+
+class _RouterShellState extends State<RouterShell> {
+  final PageController _pageController = PageController();
+  final List<ScrollController> _scrolls = List.generate(
+    4,
+    (_) => ScrollController(),
+  );
+  final ValueNotifier<int> _tabNotifier = ValueNotifier(0);
+  final ValueNotifier<int> _titleRevision = ValueNotifier(0);
+  late MergedListenable _barListenable;
+  String _lastRouterTitle = '';
+  int _selected = 0;
+  bool _animatingToPage = false;
+  bool _appsLoaded = false;
+  bool _configLoaded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastRouterTitle = widget.store.activeRouterDisplayName;
+    widget.store.snapshotRevision.addListener(_syncRouterTitleFromSnapshot);
+    _barListenable = _createBarListenable(widget.store);
+  }
+
+  @override
+  void didUpdateWidget(covariant RouterShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.store != widget.store) {
+      oldWidget.store.snapshotRevision.removeListener(
+        _syncRouterTitleFromSnapshot,
+      );
+      _barListenable.dispose();
+      _lastRouterTitle = widget.store.activeRouterDisplayName;
+      widget.store.snapshotRevision.addListener(_syncRouterTitleFromSnapshot);
+      _barListenable = _createBarListenable(widget.store);
+    }
+  }
+
+  MergedListenable _createBarListenable(RouterStore store) {
+    return MergedListenable([
+      _tabNotifier,
+      _titleRevision,
+      store.dashboardLayoutRevision,
+      store.clientsFilterRevision,
+      store.appsRevision,
+      store.profilesRevision,
+    ]);
+  }
+
+  void _syncRouterTitleFromSnapshot() {
+    final next = widget.store.activeRouterDisplayName;
+    if (next != _lastRouterTitle) {
+      _lastRouterTitle = next;
+      _titleRevision.value++;
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.store.snapshotRevision.removeListener(_syncRouterTitleFromSnapshot);
+    _barListenable.dispose();
+    _titleRevision.dispose();
+    _pageController.dispose();
+    for (final c in _scrolls) {
+      c.dispose();
+    }
+    _tabNotifier.dispose();
+    super.dispose();
+  }
+
+  void _scrollToTop(int index) {
+    final c = _scrolls[index];
+    if (c.hasClients && c.offset > 0) {
+      c.animateTo(
+        0,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  void _selectTab(int index) {
+    dismissKeyboardFocus();
+    if (index == _selected) {
+      _scrollToTop(index);
+      return;
+    }
+    if (widget.store.dashboardEditing) {
+      widget.store.setDashboardEditing(false);
+    }
+    setState(() => _selected = index);
+    _tabNotifier.value = index;
+    _animatingToPage = true;
+    final distance = (index - (_pageController.page?.round() ?? index)).abs();
+    final future = distance > 1
+        ? (() {
+            _pageController.jumpToPage(index);
+            return Future<void>.value();
+          })()
+        : _pageController.animateToPage(
+            index,
+            duration: const Duration(milliseconds: 280),
+            curve: Curves.easeOutCubic,
+          );
+    unawaited(
+      future.whenComplete(() {
+        _animatingToPage = false;
+        if (mounted) _onTabSettled(index);
+      }),
+    );
+  }
+
+  void _onPageChanged(int index) {
+    dismissKeyboardFocus();
+    if (_animatingToPage) return;
+    if (widget.store.dashboardEditing && index != 0) {
+      widget.store.setDashboardEditing(false);
+    }
+    if (_selected != index) {
+      setState(() => _selected = index);
+      _tabNotifier.value = index;
+    }
+    // Defer any lazy fetch slightly so fling deceleration stays locked at 120fps.
+    Future<void>.delayed(const Duration(milliseconds: 260), () {
+      if (mounted && _selected == index) _onTabSettled(index);
+    });
+  }
+
+  void _onTabSettled(int index) {
+    if (index == 2 && !_appsLoaded) {
+      _appsLoaded = true;
+      unawaited(
+        widget.store.refreshApps(showIndicator: !widget.store.appsEverLoaded),
+      );
+    } else if (index == 3 && !_configLoaded) {
+      _configLoaded = true;
+      unawaited(widget.store.refreshNetwork(showIndicator: true));
+    }
+  }
+
+  void _refreshActiveTab() {
+    dismissKeyboardFocus();
+    switch (_selected) {
+      case 0:
+      case 1:
+        unawaited(widget.store.refreshSnapshot(showIndicator: true));
+      case 2:
+        unawaited(
+          widget.store.refreshApps(showIndicator: true, forceVersionProbe: true),
+        );
+      case 3:
+        unawaited(widget.store.refreshSnapshot(showIndicator: true));
+        unawaited(widget.store.refreshNetwork());
+        unawaited(widget.store.refreshSystem());
+    }
+  }
+
+  void _openAppSettings() {
+    dismissKeyboardFocus();
+    Navigator.of(context).push(
+      ui.CardPageRoute<void>(
+        builder: (_) => AppSettingsPage(store: widget.store),
+      ),
+    );
+  }
+
+  void _openRouterSwitcher() {
+    dismissKeyboardFocus();
+    showRouterManagerSheet(context, widget.store);
+  }
+
+  void _openPackageManagerSheet() {
+    dismissKeyboardFocus();
+    showPackageManagerSheet(context, widget.store);
+  }
+
+  Widget _buildHomeTitleWidget(BuildContext context) {
+    final store = widget.store;
+    if (store.dashboardEditing) {
+      return const Text('编辑主页', maxLines: 1, overflow: TextOverflow.ellipsis);
+    }
+    final cs = context.colorScheme;
+    final accent = store.activeRouterColor;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _openRouterSwitcher,
+      child: ui.ElasticPress(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 8,
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: ShapeDecoration(
+                  color: accent.withValues(alpha: 0.16),
+                  shape: ui.AppShape.all(9),
+                ),
+                child: Center(
+                  child: ui.GlyphIcon(
+                    AppIcons.forRouterLogo(store.activeRouterLogoKey),
+                    size: 16,
+                    color: accent,
+                  ),
+                ),
+              ),
+              Flexible(
+                child: Text(
+                  store.activeRouterDisplayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ui.GlyphIcon(
+                AppIcons.chevronDown,
+                size: 14,
+                color: cs.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTitleForTab(BuildContext context, int tab) {
+    if (tab == 0) return _buildHomeTitleWidget(context);
+    final label = switch (tab) {
+      1 => '终端',
+      2 => '应用',
+      _ => '配置',
+    };
+    return Text(label, maxLines: 1, overflow: TextOverflow.ellipsis);
+  }
+
+  List<ui.PopupMenuItem> _homeMenuItems(BuildContext context) {
+    final store = widget.store;
+    return [
+      ui.PopupMenuItem(
+        label: '编辑卡片',
+        glyph: AppIcons.edit,
+        onPressed: () => store.setDashboardEditing(true),
+      ),
+      ui.PopupMenuItem(
+        label: '添加卡片',
+        glyph: AppIcons.plus,
+        onPressed: () => showAddDashboardCardSheet(context, store),
+      ),
+      ui.PopupMenuItem(
+        label: '外观模式',
+        glyph: AppIcons.palette,
+        section: const ui.PopupMenuSection(),
+        subItems: [
+          for (final entry in const [
+            ('system', '跟随系统'),
+            ('light', '浅色模式'),
+            ('dark', '深色模式'),
+          ])
+            ui.PopupMenuItem(
+              label: entry.$2,
+              checked: store.themeModeKey == entry.$1,
+              onPressed: () => unawaited(store.setThemeModeKey(entry.$1)),
+            ),
+        ],
+      ),
+      ui.PopupMenuItem(
+        label: '刷新频率',
+        glyph: AppIcons.timer,
+        subItems: [
+          for (final sec in const [2, 3, 5, 10])
+            ui.PopupMenuItem(
+              label: '$sec 秒',
+              checked: store.refreshSeconds == sec,
+              onPressed: () => unawaited(store.setRefreshSeconds(sec)),
+            ),
+        ],
+      ),
+      ui.PopupMenuItem(
+        label: '恢复默认布局',
+        glyph: AppIcons.reset,
+        section: const ui.PopupMenuSection(),
+        onPressed: () {
+          unawaited(store.resetDashboardCards());
+          showToast(context, '已恢复默认卡片布局', level: ui.BannerLevel.success);
+        },
+      ),
+    ];
+  }
+
+  List<ui.PopupMenuItem> _clientsMenuItems() {
+    final store = widget.store;
+    return [
+      ui.PopupMenuItem(
+        label: '排序方式',
+        glyph: ui.Glyphs.sort,
+        subItems: [
+          for (final mode in ClientSortMode.values)
+            ui.PopupMenuItem(
+              label: '按${mode.label}',
+              checked: store.clientSortMode == mode,
+              onPressed: () => store.setClientSort(mode),
+            ),
+        ],
+      ),
+      ui.PopupMenuItem(
+        label: '排序方向',
+        glyph: AppIcons.connections,
+        subItems: [
+          ui.PopupMenuItem(
+            label: '降序（高到低）',
+            checked: !store.clientSortAsc,
+            onPressed: () => store.setClientSortAsc(false),
+          ),
+          ui.PopupMenuItem(
+            label: '升序（低到高）',
+            checked: store.clientSortAsc,
+            onPressed: () => store.setClientSortAsc(true),
+          ),
+        ],
+      ),
+      ui.PopupMenuItem(
+        label: '在线状态',
+        glyph: AppIcons.devices,
+        section: const ui.PopupMenuSection(),
+        subItems: [
+          for (final s in const [
+            ('online', '在线设备'),
+            ('offline', '离线设备'),
+            ('all', '全部设备'),
+          ])
+            ui.PopupMenuItem(
+              label: s.$2,
+              checked: store.clientStatusFilter == s.$1,
+              onPressed: () => store.setClientStatusFilter(s.$1),
+            ),
+        ],
+      ),
+      ui.PopupMenuItem(
+        label: '按种类分组显示',
+        glyph: AppIcons.grid,
+        section: const ui.PopupMenuSection(),
+        checked: store.clientGroupByCategory,
+        onPressed: () =>
+            store.setClientGroupByCategory(!store.clientGroupByCategory),
+      ),
+      ui.PopupMenuItem(
+        label: '设备种类',
+        glyph: AppIcons.devices,
+        subItems: [
+          ui.PopupMenuItem(
+            label: '全部种类',
+            checked: store.clientCategoryFilter == 'all',
+            onPressed: () => store.setClientCategoryFilter('all'),
+          ),
+          for (final c in FormatUtils.deviceIconChoices)
+            if (c.$1 != 'auto')
+              ui.PopupMenuItem(
+                label: c.$2,
+                checked: store.clientCategoryFilter == c.$1,
+                onPressed: () => store.setClientCategoryFilter(c.$1),
+              ),
+        ],
+      ),
+      ui.PopupMenuItem(
+        label: '接入方式',
+        glyph: AppIcons.wifi,
+        subItems: [
+          for (final a in const [
+            ('all', '全部接入'),
+            ('wifi', '无线 Wi-Fi'),
+            ('wired', '有线 LAN'),
+          ])
+            ui.PopupMenuItem(
+              label: a.$2,
+              checked: store.clientAccessFilter == a.$1,
+              onPressed: () => store.setClientAccessFilter(a.$1),
+            ),
+        ],
+      ),
+    ];
+  }
+
+  List<ui.PopupMenuItem> _appsMenuItems(BuildContext context) {
+    final store = widget.store;
+    return [
+      ui.PopupMenuItem(
+        label: '刷新应用状态',
+        glyph: AppIcons.refresh,
+        onPressed: () => unawaited(store.refreshApps(showIndicator: true)),
+      ),
+      ui.PopupMenuItem(
+        label: '软件包管理',
+        glyph: AppIcons.packageBox,
+        section: const ui.PopupMenuSection(),
+        onPressed: _openPackageManagerSheet,
+      ),
+    ];
+  }
+
+  List<ui.PopupMenuItem> _configMenuItems(BuildContext context) {
+    final store = widget.store;
+    return [
+      ui.PopupMenuItem(
+        label: '刷新全部配置',
+        glyph: AppIcons.refresh,
+        onPressed: () {
+          unawaited(store.refreshSnapshot(showIndicator: true));
+          unawaited(store.refreshNetwork());
+          unawaited(store.refreshSystem());
+        },
+      ),
+      ui.PopupMenuItem(
+        label: '重启路由器',
+        glyph: AppIcons.power,
+        danger: true,
+        section: const ui.PopupMenuSection(),
+        onPressed: () async {
+          final confirmed = await showConfirmDialog(
+            context,
+            title: '确认重启路由器',
+            message: '路由器将断开所有网络连接并重新启动，通常需要 60–90 秒恢复。',
+            confirmLabel: '立即重启',
+            destructive: true,
+          );
+          if (!confirmed || !context.mounted) return;
+          final res = await store.rebootRouter();
+          if (context.mounted) showActionToast(context, res);
+        },
+      ),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final cs = context.colorScheme;
+
+    return ui.PrismScaffold(
+      backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      bar: RouterScaffoldBar(
+        listenable: _barListenable,
+        loading: store.busyNotifier,
+        titleBuilder: (barCtx) => AnimatedSwitcher(
+          duration: const Duration(milliseconds: 180),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          child: Align(
+            key: ValueKey(
+              'tab_title_${_selected}_${store.dashboardEditing}_${store.activeProfileId}',
+            ),
+            alignment: AlignmentDirectional.centerStart,
+            child: _buildTitleForTab(barCtx, _selected),
+          ),
+        ),
+        pillActionsBuilder: (barCtx) {
+          if (_selected == 0 && store.dashboardEditing) {
+            return [
+              ui.IconButton(
+                tooltip: '添加卡片',
+                onPressed: () => showAddDashboardCardSheet(barCtx, store),
+                icon: const ui.GlyphIcon(AppIcons.plus, size: 20),
+              ),
+              ui.IconButton(
+                tooltip: '恢复默认',
+                onPressed: () {
+                  unawaited(store.resetDashboardCards());
+                  showToast(
+                    barCtx,
+                    '已恢复默认卡片布局',
+                    level: ui.BannerLevel.success,
+                  );
+                },
+                icon: const ui.GlyphIcon(AppIcons.reset, size: 19),
+              ),
+            ];
+          }
+          // Exact FlClash Screenshot-2 fused glass pill: Refresh + App Settings
+          return [
+            BarRefreshIconButton(
+              busy: store.busyNotifier,
+              onPressed: _refreshActiveTab,
+            ),
+            ui.IconButton(
+              tooltip: '应用设置',
+              onPressed: _openAppSettings,
+              icon: const ui.GlyphIcon(AppIcons.settings, size: 20),
+            ),
+          ];
+        },
+        actions: _selected == 2
+            ? [
+                GlassCircleButton(
+                  tooltip: '软件包管理',
+                  onPressed: _openPackageManagerSheet,
+                  icon: const ui.GlyphIcon(AppIcons.plus, size: 19),
+                ),
+              ]
+            : const [],
+        menuBuilder: (barCtx) {
+          if (_selected == 0 && store.dashboardEditing) return null;
+          return switch (_selected) {
+            0 => () => _homeMenuItems(barCtx),
+            1 => _clientsMenuItems,
+            2 => () => _appsMenuItems(barCtx),
+            _ => () => _configMenuItems(barCtx),
+          };
+        },
+        accentActionBuilder: (_) {
+          if (_selected == 0 && store.dashboardEditing) {
+            return GlassCircleButton(
+              tooltip: '完成编辑',
+              isSelected: true,
+              onPressed: () => store.setDashboardEditing(false),
+              icon: const ui.GlyphIcon(ui.Glyphs.check, size: 20),
+            );
+          }
+          return null;
+        },
+      ),
+      body: Stack(
+        children: [
+          PageView(
+            controller: _pageController,
+            physics: const PageScrollPhysics(
+              parent: ClampingScrollPhysics(),
+            ),
+            onPageChanged: _onPageChanged,
+            children: [
+              ui.KeepScope(
+                child: ExcludeFocus(
+                  excluding: _selected != 0,
+                  child: FocusScope(
+                    child: RepaintBoundary(
+                      child: DashboardView(
+                        store: store,
+                        controller: _scrolls[0],
+                        onJumpTab: _selectTab,
+                        pageController: _pageController,
+                        activeTabListenable: _tabNotifier,
+                        tabIndex: 0,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              ui.KeepScope(
+                child: ExcludeFocus(
+                  excluding: _selected != 1,
+                  child: FocusScope(
+                    child: RepaintBoundary(
+                      child: ClientsView(
+                        store: store,
+                        controller: _scrolls[1],
+                        pageController: _pageController,
+                        activeTabListenable: _tabNotifier,
+                        tabIndex: 1,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              ui.KeepScope(
+                child: ExcludeFocus(
+                  excluding: _selected != 2,
+                  child: FocusScope(
+                    child: RepaintBoundary(
+                      child: AppsView(
+                        store: store,
+                        controller: _scrolls[2],
+                        pageController: _pageController,
+                        activeTabListenable: _tabNotifier,
+                        tabIndex: 2,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              ui.KeepScope(
+                child: ExcludeFocus(
+                  excluding: _selected != 3,
+                  child: FocusScope(
+                    child: RepaintBoundary(
+                      child: ConfigTabView(
+                        store: store,
+                        controller: _scrolls[3],
+                        pageController: _pageController,
+                        activeTabListenable: _tabNotifier,
+                        tabIndex: 3,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: ui.NavigationDock(
+              destinations: const [
+                ui.NavigationDockDestination(
+                  glyph: AppIcons.dashboard,
+                  label: '主页',
+                ),
+                ui.NavigationDockDestination(
+                  glyph: AppIcons.devices,
+                  label: '终端',
+                ),
+                ui.NavigationDockDestination(
+                  glyph: AppIcons.apps,
+                  label: '应用',
+                ),
+                ui.NavigationDockDestination(
+                  glyph: AppIcons.config,
+                  label: '配置',
+                ),
+              ],
+              selectedIndex: _selected,
+              onSelected: _selectTab,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

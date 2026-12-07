@@ -1,0 +1,1269 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/icons/icons.dart' as ui;
+import 'package:prism_ui/prism_ui.dart' as ui;
+
+import '../../data/openclash_controller.dart';
+import '../../data/openclash_models.dart';
+import '../../ui/app_icons.dart';
+import '../../ui/dashboard_chrome.dart';
+import '../../ui/perf_utils.dart';
+import 'openclash_sheets.dart';
+
+/// Tab 1: FlClash & Zashboard Proxies & Split-Routing Panel.
+///
+/// Defaults to collapsible vertical grouped list (`ProxyViewStyle.expanded`) so
+/// routers with 40+ strategy groups can jump to any group without endless
+/// horizontal swiping; also supports FlClash horizontal capsule tabs with a
+/// searchable quick-jump picker sheet.
+class OpenClashProxiesTab extends StatefulWidget {
+  const OpenClashProxiesTab({
+    super.key,
+    required this.ctrl,
+    required this.scrollController,
+    required this.searchVisible,
+    required this.searchController,
+    required this.onJumpOverview,
+    this.pageController,
+    this.activeTabListenable,
+    this.tabIndex,
+  });
+
+  final OpenClashController ctrl;
+  final ScrollController scrollController;
+  final ValueNotifier<bool> searchVisible;
+  final TextEditingController searchController;
+  final VoidCallback onJumpOverview;
+  final PageController? pageController;
+  final ValueListenable<int>? activeTabListenable;
+  final int? tabIndex;
+
+  @override
+  State<OpenClashProxiesTab> createState() => OpenClashProxiesTabState();
+}
+
+class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
+  final Set<String> _expandedGroups = {};
+  final GlobalKey _selectedNodeKey = GlobalKey();
+  late TabVisibilityListenable _viewListenable;
+
+  TabVisibilityListenable _createListenable() => TabVisibilityListenable(
+    sources: [
+      widget.ctrl.statusRevision,
+      widget.ctrl.proxiesRevision,
+      widget.ctrl.testingGroups,
+    ],
+    pageController: widget.pageController,
+    activeTabListenable: widget.activeTabListenable,
+    tabIndex: widget.tabIndex,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _viewListenable = _createListenable();
+    widget.searchController.addListener(_onSearchChanged);
+    widget.searchVisible.addListener(_onSearchChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant OpenClashProxiesTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.ctrl != widget.ctrl ||
+        oldWidget.pageController != widget.pageController ||
+        oldWidget.activeTabListenable != widget.activeTabListenable ||
+        oldWidget.tabIndex != widget.tabIndex) {
+      _viewListenable.dispose();
+      _viewListenable = _createListenable();
+    }
+  }
+
+  @override
+  void dispose() {
+    _viewListenable.dispose();
+    widget.searchController.removeListener(_onSearchChanged);
+    widget.searchVisible.removeListener(_onSearchChanged);
+    super.dispose();
+  }
+
+  void _onSearchChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// Expands all strategy groups in grouped-list mode.
+  void expandAll() {
+    final groups = widget.ctrl.orderedGroups;
+    setState(() {
+      _expandedGroups
+        ..clear()
+        ..addAll(groups.map((g) => g.name));
+    });
+  }
+
+  /// Collapses all strategy groups in grouped-list mode.
+  void collapseAll() {
+    setState(() {
+      _expandedGroups.clear();
+    });
+  }
+
+  /// Scrolls smoothly to the currently selected proxy card (FlClash `滚动到已选`).
+  void scrollToSelected() {
+    final ctx = _selectedNodeKey.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+        alignment: 0.35,
+      );
+      return;
+    }
+    final ctrl = widget.ctrl;
+    final groups = ctrl.orderedGroups;
+    if (groups.isEmpty) return;
+    final active = groups.firstWhere(
+      (g) => g.name == ctrl.selectedGroupName,
+      orElse: () => groups.first,
+    );
+    if (ctrl.proxyViewStyle == ProxyViewStyle.expanded &&
+        !_expandedGroups.contains(active.name)) {
+      setState(() => _expandedGroups.add(active.name));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final nextCtx = _selectedNodeKey.currentContext;
+        if (nextCtx != null) {
+          Scrollable.ensureVisible(
+            nextCtx,
+            duration: const Duration(milliseconds: 320),
+            curve: Curves.easeOutCubic,
+            alignment: 0.35,
+          );
+        }
+      });
+      return;
+    }
+    final children = ctrl.childrenForGroup(
+      active,
+      query: widget.searchVisible.value ? widget.searchController.text : '',
+    );
+    final idx = children.indexWhere((n) => n.name == active.now);
+    if (idx >= 0 && widget.scrollController.hasClients) {
+      final cols = ctrl.proxyColumns;
+      final cardExtent = cols == 1 ? 82.0 : (cols == 3 ? 112.0 : 104.0);
+      const rowSpacing = 8.0;
+      final row = idx ~/ cols;
+      // Estimate header height accurately for both Tabs and Expanded modes.
+      double headerOffset;
+      if (ctrl.proxyViewStyle == ProxyViewStyle.expanded) {
+        headerOffset = 12.0;
+        for (final g in groups) {
+          if (g.name == active.name) {
+            headerOffset += 78.0;
+            break;
+          }
+          headerOffset += 78.0;
+          if (_expandedGroups.contains(g.name)) {
+            final gCount = ctrl
+                .childrenForGroup(
+                  g,
+                  query: widget.searchVisible.value
+                      ? widget.searchController.text
+                      : '',
+                )
+                .length;
+            final gRows = (gCount + cols - 1) ~/ cols;
+            headerOffset += gRows * (cardExtent + rowSpacing) + 12.0;
+          }
+        }
+      } else {
+        headerOffset = 120.0;
+      }
+      final approxOffset = (headerOffset + row * (cardExtent + rowSpacing))
+          .clamp(0.0, widget.scrollController.position.maxScrollExtent);
+      unawaited(
+        widget.scrollController
+            .animateTo(
+              approxOffset,
+              duration: const Duration(milliseconds: 280),
+              curve: Curves.easeOutCubic,
+            )
+            .then((_) {
+              if (!mounted) return;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                final nextCtx = _selectedNodeKey.currentContext;
+                if (nextCtx != null && mounted) {
+                  Scrollable.ensureVisible(
+                    nextCtx,
+                    duration: const Duration(milliseconds: 220),
+                    curve: Curves.easeOutCubic,
+                    alignment: 0.35,
+                  );
+                }
+              });
+            }),
+      );
+    }
+  }
+
+  Future<void> _selectNode(MihomoProxyNode group, MihomoProxyNode node) async {
+    unawaited(HapticFeedback.selectionClick());
+    final res = await widget.ctrl.selectProxy(group.name, node.name);
+    if (mounted && !res.ok) {
+      showActionToast(context, res);
+    }
+  }
+
+  Future<void> _testGroup(String groupName) async {
+    final res = await widget.ctrl.testGroupDelay(groupName);
+    if (mounted) showActionToast(context, res);
+  }
+
+  void _openGroupJumpSheet(List<MihomoProxyNode> groups) {
+    dismissKeyboardFocus();
+    unawaited(
+      ui.showSnapSheet<void>(
+        context,
+        builder: (_, _) => _GroupJumpSheet(
+          ctrl: widget.ctrl,
+          groups: groups,
+          onSelect: (name) {
+            widget.ctrl.selectGroupTab(name);
+            setState(() {
+              _expandedGroups
+                ..clear()
+                ..add(name);
+            });
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.ctrl;
+    final topPad = MediaQuery.paddingOf(context).top;
+
+    return ListenableBuilder(
+      listenable: _viewListenable,
+      builder: (context, _) {
+        if (!ctrl.mihomoConnected) {
+          return _buildDisconnectedState(context, topPad);
+        }
+
+        final groups = ctrl.orderedGroups;
+        if (groups.isEmpty) {
+          return _buildEmptyProxiesState(context, topPad);
+        }
+
+        final query =
+            widget.searchVisible.value ? widget.searchController.text : '';
+
+        if (ctrl.proxyViewStyle == ProxyViewStyle.expanded) {
+          return _buildExpandedView(context, topPad, groups, query);
+        }
+        return _buildFlClashTabsView(context, topPad, groups, query);
+      },
+    );
+  }
+
+  Widget _buildDisconnectedState(BuildContext context, double topPad) {
+    final cs = context.colorScheme;
+    return ListView(
+      controller: widget.scrollController,
+      padding: EdgeInsets.fromLTRB(16, topPad + 16, 16, 114),
+      children: [
+        DashboardCard(
+          padding: const EdgeInsets.symmetric(vertical: 32, horizontal: 20),
+          child: Column(
+            spacing: 12,
+            children: [
+              ui.GlyphIcon(
+                AppIcons.globe,
+                size: 32,
+                color: cs.onSurfaceVariant,
+              ),
+              Text(
+                widget.ctrl.uci.running ? '尚未连接到控制面板' : 'OpenClash 当前未运行',
+                style: ui.AppTextStyle.headline.of(context),
+              ),
+              Text(
+                widget.ctrl.uci.running
+                    ? '请前往概览页检查面板端口/密钥或使用 SSH 隧道连接'
+                    : '启动 OpenClash 后即可在此切换策略组与节点测速',
+                textAlign: TextAlign.center,
+                style: ui.AppTextStyle.footnote
+                    .of(context)
+                    .copyWith(color: cs.onSurfaceVariant),
+              ),
+              ui.FilledButton(
+                onPressed: widget.onJumpOverview,
+                child: const Text('前往概览'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildEmptyProxiesState(BuildContext context, double topPad) {
+    final cs = context.colorScheme;
+    return ListView(
+      controller: widget.scrollController,
+      padding: EdgeInsets.fromLTRB(16, topPad + 16, 16, 114),
+      children: [
+        DashboardCard(
+          padding: const EdgeInsets.symmetric(vertical: 32, horizontal: 20),
+          child: Column(
+            spacing: 10,
+            children: [
+              if (widget.ctrl.loadingProxies)
+                const ui.ActivityIndicator(size: 24)
+              else
+                ui.GlyphIcon(
+                  AppIcons.globe,
+                  size: 30,
+                  color: cs.onSurfaceVariant,
+                ),
+              Text(
+                widget.ctrl.loadingProxies ? '正在加载策略组…' : '未读取到策略组',
+                style: ui.AppTextStyle.subheadline
+                    .of(context)
+                    .copyWith(color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// FlClash horizontal capsule group pills + quick-jump button + Bento node cards.
+  Widget _buildFlClashTabsView(
+    BuildContext context,
+    double topPad,
+    List<MihomoProxyNode> groups,
+    String query,
+  ) {
+    final ctrl = widget.ctrl;
+    final cs = context.colorScheme;
+    final activeGroup = groups.firstWhere(
+      (g) => g.name == ctrl.selectedGroupName,
+      orElse: () => groups.first,
+    );
+    final children = ctrl.childrenForGroup(activeGroup, query: query);
+    final chain = ctrl.resolveGroupChain(activeGroup.name);
+    final testingThisGroup = ctrl.testingGroups.value.contains(activeGroup.name);
+    final cols = ctrl.proxyColumns;
+    final cardExtent = cols == 1 ? 82.0 : (cols == 3 ? 112.0 : 104.0);
+
+    return CustomScrollView(
+      controller: widget.scrollController,
+      slivers: [
+        SliverPadding(padding: EdgeInsets.only(top: topPad + 8)),
+        // Horizontal capsule pills + quick-jump picker for large group lists
+        SliverToBoxAdapter(
+          child: SizedBox(
+            height: 40,
+            child: Row(
+              children: [
+                if (groups.length > 4)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 16, right: 6),
+                    child: ui.TonalButton(
+                      label: '分组 (${groups.length})',
+                      glyph: AppIcons.listLines,
+                      size: ui.TonalButtonSize.compact,
+                      onPressed: () => _openGroupJumpSheet(groups),
+                    ),
+                  ),
+                Expanded(
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    padding: EdgeInsets.only(
+                      left: groups.length > 4 ? 2 : 16,
+                      right: 16,
+                    ),
+                    itemCount: groups.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                    itemBuilder: (context, idx) {
+                      final g = groups[idx];
+                      final selected = g.name == activeGroup.name;
+                      return FlClashFilterPill(
+                        label: g.name,
+                        selected: selected,
+                        onTap: () => ctrl.selectGroupTab(g.name),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        // Compact Zashboard group metadata & resolved chain strip
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+            child: DashboardBlock(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                spacing: 8,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 3,
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            StatusPill(
+                              label: activeGroup.displayType,
+                              tone: StatusTone.info,
+                              compact: true,
+                            ),
+                            StatusPill(
+                              label:
+                                  '${children.length}/${activeGroup.all.length}',
+                              tone: StatusTone.muted,
+                              compact: true,
+                            ),
+                            if (activeGroup.fixed.isNotEmpty)
+                              const StatusPill(
+                                label: '已固定',
+                                tone: StatusTone.warning,
+                                compact: true,
+                              ),
+                          ],
+                        ),
+                        if (chain.length > 1)
+                          Text(
+                            chain.skip(1).join(' → '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ui.AppTextStyle.caption1
+                                .of(context, emphasized: true)
+                                .copyWith(color: cs.onSurfaceVariant),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (activeGroup.fixed.isNotEmpty)
+                    ui.TonalButton(
+                      label: '取消固定',
+                      size: ui.TonalButtonSize.compact,
+                      onPressed: () async {
+                        final res = await ctrl.unfixGroup(activeGroup.name);
+                        if (context.mounted) showActionToast(context, res);
+                      },
+                    ),
+                  if (testingThisGroup)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 6),
+                      child: ui.ActivityIndicator(size: 16),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (children.isEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 114),
+              child: DashboardCard(
+                radius: 22,
+                padding: const EdgeInsets.symmetric(
+                  vertical: 28,
+                  horizontal: 18,
+                ),
+                child: Center(
+                  child: Text(
+                    query.isNotEmpty ? '没有匹配的节点' : '当前策略组暂无可显示节点',
+                    style: ui.AppTextStyle.footnote
+                        .of(context)
+                        .copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ),
+              ),
+            ),
+          )
+        else
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 114),
+            sliver: SliverGrid(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: cols,
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                mainAxisExtent: cardExtent,
+              ),
+              delegate: SliverChildBuilderDelegate((context, idx) {
+                final node = children[idx];
+                final isSelected = activeGroup.now == node.name;
+                return _ProxyNodeCard(
+                  key: isSelected
+                      ? _selectedNodeKey
+                      : ValueKey('${activeGroup.name}::${node.name}'),
+                  ctrl: ctrl,
+                  node: node,
+                  selected: isSelected,
+                  compact: cols == 3,
+                  singleRow: cols == 1,
+                  onSelect: () => _selectNode(activeGroup, node),
+                );
+              }, childCount: children.length),
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// Default grouped vertical collapsible view — designed for 40+ strategy
+  /// groups so every group's current selection & latency is immediately visible
+  /// without swiping sideways, and tapping any group smoothly reveals its nodes.
+  Widget _buildExpandedView(
+    BuildContext context,
+    double topPad,
+    List<MihomoProxyNode> groups,
+    String query,
+  ) {
+    final ctrl = widget.ctrl;
+    final cs = context.colorScheme;
+    final cols = ctrl.proxyColumns;
+    final q = query.trim().toLowerCase();
+
+    final visibleEntries = <(MihomoProxyNode, List<MihomoProxyNode>)>[];
+    for (final g in groups) {
+      final groupMatches = q.isNotEmpty && g.name.toLowerCase().contains(q);
+      final children = ctrl.childrenForGroup(
+        g,
+        query: groupMatches ? '' : query,
+      );
+      if (q.isNotEmpty && !groupMatches && children.isEmpty) continue;
+      visibleEntries.add((g, children));
+    }
+
+    final hasExpanded = _expandedGroups.isNotEmpty;
+
+    return CustomScrollView(
+      controller: widget.scrollController,
+      slivers: [
+        SliverPadding(padding: EdgeInsets.only(top: topPad + 6)),
+        // Minimal single-row group counter + quick jump / collapse bar
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: Row(
+              spacing: 8,
+              children: [
+                Expanded(
+                  child: ui.PressRegion(
+                    onTap: () => _openGroupJumpSheet(groups),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        spacing: 6,
+                        children: [
+                          ui.GlyphIcon(
+                            AppIcons.listLines,
+                            size: 15,
+                            color: cs.primary,
+                          ),
+                          Flexible(
+                            child: Text(
+                              q.isNotEmpty
+                                  ? '匹配 ${visibleEntries.length} / ${groups.length} 个策略组'
+                                  : '策略组 · ${groups.length}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ui.AppTextStyle.footnote
+                                  .of(context, emphasized: true)
+                                  .copyWith(color: cs.onSurfaceVariant),
+                            ),
+                          ),
+                          if (groups.length > 4)
+                            ui.GlyphIcon(
+                              AppIcons.chevronRight,
+                              size: 13,
+                              color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (hasExpanded)
+                  ui.TonalButton(
+                    label: '收起',
+                    size: ui.TonalButtonSize.compact,
+                    onPressed: collapseAll,
+                  ),
+                if (groups.length > 6)
+                  ui.TonalButton(
+                    label: '定位',
+                    size: ui.TonalButtonSize.compact,
+                    onPressed: () => _openGroupJumpSheet(groups),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        if (visibleEntries.isEmpty)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 114),
+              child: DashboardCard(
+                radius: 20,
+                padding: const EdgeInsets.symmetric(
+                  vertical: 28,
+                  horizontal: 18,
+                ),
+                child: Center(
+                  child: Text(
+                    '没有匹配的策略组或节点',
+                    style: ui.AppTextStyle.footnote
+                        .of(context)
+                        .copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ),
+              ),
+            ),
+          )
+        else
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 114),
+            sliver: SliverList.separated(
+              itemCount: visibleEntries.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 8),
+              itemBuilder: (context, idx) {
+                final (g, children) = visibleEntries[idx];
+                final expanded = _expandedGroups.contains(g.name) || q.isNotEmpty;
+                final chain = ctrl.resolveGroupChain(g.name);
+                final leafName = chain.length > 1 ? chain.last : g.now;
+                final testing = ctrl.testingGroups.value.contains(g.name);
+                final isPrimaryGroup = g.name == ctrl.selectedGroupName;
+                final shortType = switch (g.type.toLowerCase()) {
+                  'selector' || 'select' => '手动',
+                  'urltest' => '自动',
+                  'fallback' => '容灾',
+                  'loadbalance' => '均衡',
+                  'smart' => '智能',
+                  'relay' => '链式',
+                  _ => g.displayType,
+                };
+                final selectionLabel = chain.length > 1
+                    ? chain.skip(1).join(' → ')
+                    : (g.now.isNotEmpty ? g.now : '${g.all.length} 节点');
+
+                return DashboardCard(
+                  radius: 18,
+                  padding: const EdgeInsets.fromLTRB(14, 11, 10, 11),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      ui.PressRegion(
+                        onTap: () {
+                          ctrl.selectGroupTab(g.name);
+                          setState(() {
+                            if (_expandedGroups.contains(g.name)) {
+                              _expandedGroups.remove(g.name);
+                            } else {
+                              _expandedGroups.add(g.name);
+                            }
+                          });
+                        },
+                        child: Row(
+                          spacing: 8,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                spacing: 3,
+                                children: [
+                                  Row(
+                                    spacing: 6,
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          g.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ui.AppTextStyle.subheadline.of(
+                                            context,
+                                            emphasized: true,
+                                          ),
+                                        ),
+                                      ),
+                                      Text(
+                                        '$shortType · ${g.all.length}',
+                                        style: ui.AppTextStyle.caption2
+                                            .of(context)
+                                            .copyWith(
+                                              color: cs.onSurfaceVariant
+                                                  .withValues(alpha: 0.72),
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                  Text(
+                                    selectionLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: ui.AppTextStyle.caption1
+                                        .of(context)
+                                        .copyWith(
+                                          color: cs.primary
+                                              .withValues(alpha: 0.92),
+                                        ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (g.fixed.isNotEmpty)
+                              ui.TonalButton(
+                                label: '解固',
+                                size: ui.TonalButtonSize.compact,
+                                onPressed: () async {
+                                  final res = await ctrl.unfixGroup(g.name);
+                                  if (context.mounted) {
+                                    showActionToast(context, res);
+                                  }
+                                },
+                              ),
+                            if (leafName.isNotEmpty)
+                              _InlineLeafDelay(
+                                ctrl: ctrl,
+                                nodeName: leafName,
+                              ),
+                            ui.PressRegion(
+                              onTap: testing ? null : () => _testGroup(g.name),
+                              child: SizedBox(
+                                width: 32,
+                                height: 32,
+                                child: Center(
+                                  child: testing
+                                      ? const ui.ActivityIndicator(size: 14)
+                                      : ui.GlyphIcon(
+                                          AppIcons.bolt,
+                                          size: 16,
+                                          color: cs.primary,
+                                        ),
+                                ),
+                              ),
+                            ),
+                            AnimatedRotation(
+                              turns: expanded ? 0.25 : 0.0,
+                              duration: const Duration(milliseconds: 200),
+                              curve: Curves.easeOutCubic,
+                              child: ui.GlyphIcon(
+                                AppIcons.chevronRight,
+                                size: 15,
+                                color: cs.onSurfaceVariant
+                                    .withValues(alpha: 0.7),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      AnimatedSize(
+                        duration: const Duration(milliseconds: 200),
+                        curve: Curves.easeOutCubic,
+                        alignment: Alignment.topCenter,
+                        child: expanded && children.isNotEmpty
+                            ? Padding(
+                                padding: const EdgeInsets.only(top: 10),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    const ui.Divider(height: 1),
+                                    const SizedBox(height: 10),
+                                    LayoutBuilder(
+                                      builder: (context, constraints) {
+                                        const gap = 8.0;
+                                        final itemW =
+                                            (constraints.maxWidth -
+                                                gap * (cols - 1)) /
+                                            cols;
+                                        return Wrap(
+                                          spacing: gap,
+                                          runSpacing: gap,
+                                          children: [
+                                            for (final node in children)
+                                              SizedBox(
+                                                width: itemW,
+                                                height: cols == 1 ? 66 : 82,
+                                                child: _ProxyNodeCard(
+                                                  key: isPrimaryGroup &&
+                                                          g.now == node.name
+                                                      ? _selectedNodeKey
+                                                      : ValueKey(
+                                                          '${g.name}::${node.name}',
+                                                        ),
+                                                  ctrl: ctrl,
+                                                  node: node,
+                                                  selected: g.now == node.name,
+                                                  compact: cols == 3,
+                                                  singleRow: cols == 1,
+                                                  nestedInCard: true,
+                                                  onSelect: () =>
+                                                      _selectNode(g, node),
+                                                ),
+                                              ),
+                                          ],
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                ),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _InlineLeafDelay extends StatelessWidget {
+  const _InlineLeafDelay({required this.ctrl, required this.nodeName});
+  final OpenClashController ctrl;
+  final String nodeName;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    return ValueListenableBuilder<int?>(
+      valueListenable: ctrl.delayNotifierFor(nodeName),
+      builder: (context, delay, _) {
+        if (delay == null) return const SizedBox.shrink();
+        if (delay <= 0) {
+          return Text(
+            '超时',
+            style: ui.AppTextStyle.caption2
+                .of(context, emphasized: true)
+                .copyWith(color: cs.destructive),
+          );
+        }
+        final color = delay < 200
+            ? cs.success
+            : (delay < 600 ? cs.warning : cs.destructive);
+        return Text(
+          '$delay ms',
+          style: ui.AppTextStyle.caption2
+              .of(context, emphasized: true)
+              .toTabular
+              .copyWith(color: color),
+        );
+      },
+    );
+  }
+}
+
+class _GroupJumpSheet extends StatefulWidget {
+  const _GroupJumpSheet({
+    required this.ctrl,
+    required this.groups,
+    required this.onSelect,
+  });
+
+  final OpenClashController ctrl;
+  final List<MihomoProxyNode> groups;
+  final ValueChanged<String> onSelect;
+
+  @override
+  State<_GroupJumpSheet> createState() => _GroupJumpSheetState();
+}
+
+class _GroupJumpSheetState extends State<_GroupJumpSheet> {
+  final TextEditingController _filterCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _filterCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    final q = _filterCtrl.text.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? widget.groups
+        : widget.groups
+              .where(
+                (g) =>
+                    g.name.toLowerCase().contains(q) ||
+                    g.now.toLowerCase().contains(q),
+              )
+              .toList();
+
+    return FlClashSheetScaffold(
+      title: '快速切换策略组 (${widget.groups.length})',
+      children: [
+        ui.SearchField(
+          controller: _filterCtrl,
+          hintText: '搜索策略组名称或当前节点…',
+          onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 12),
+        if (filtered.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 28),
+            child: Center(
+              child: Text(
+                '没有匹配的策略组',
+                style: ui.AppTextStyle.footnote
+                    .of(context)
+                    .copyWith(color: cs.onSurfaceVariant),
+              ),
+            ),
+          )
+        else
+          SheetSectionCard(
+            padding: EdgeInsets.zero,
+            children: [
+              for (var i = 0; i < filtered.length; i++) ...[
+                if (i > 0)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 14),
+                    child: ui.Divider(height: 1),
+                  ),
+                Builder(
+                  builder: (context) {
+                    final g = filtered[i];
+                    final selected = g.name == widget.ctrl.selectedGroupName;
+                    return ui.PressRegion(
+                      onTap: () {
+                        widget.onSelect(g.name);
+                        Navigator.of(context).pop();
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                        child: Row(
+                          spacing: 10,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                spacing: 2,
+                                children: [
+                                  Row(
+                                    spacing: 6,
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          g.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: ui.AppTextStyle.subheadline.of(
+                                            context,
+                                            emphasized: true,
+                                          ),
+                                        ),
+                                      ),
+                                      StatusPill(
+                                        label: g.displayType,
+                                        tone: StatusTone.muted,
+                                        compact: true,
+                                      ),
+                                    ],
+                                  ),
+                                  if (g.now.isNotEmpty)
+                                    Text(
+                                      g.now,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: ui.AppTextStyle.caption1
+                                          .of(context)
+                                          .copyWith(color: cs.primary),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            if (selected) _SelectedCheckBadge(cs: cs),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ],
+          ),
+      ],
+    );
+  }
+}
+
+/// FlClash Screenshot-2 exact Bento proxy node card:
+/// Top-left title, top-right circular primary checkmark when selected,
+/// protocol subtitle, bottom-left tappable latency lightning / ms badge.
+class _ProxyNodeCard extends StatelessWidget {
+  const _ProxyNodeCard({
+    super.key,
+    required this.ctrl,
+    required this.node,
+    required this.selected,
+    required this.onSelect,
+    this.compact = false,
+    this.singleRow = false,
+    this.nestedInCard = false,
+  });
+
+  final OpenClashController ctrl;
+  final MihomoProxyNode node;
+  final bool selected;
+  final VoidCallback onSelect;
+  final bool compact;
+  final bool singleRow;
+  final bool nestedInCard;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    final dark = cs.brightness == Brightness.dark;
+    final fill = selected
+        ? (dark
+              ? cs.primary.withValues(alpha: 0.16)
+              : cs.primaryContainer.withValues(alpha: 0.50))
+        : (nestedInCard
+              ? cs.onSurface.withValues(alpha: dark ? 0.055 : 0.04)
+              : ui.SurfaceLevel.card.colorOf(cs));
+    final radius = nestedInCard ? 14.0 : 18.0;
+    final shape = ui.AppShape.all(radius);
+
+    final delayListenable = ctrl.delayNotifierFor(node.name);
+    final subtitle = node.isGroup && node.now.isNotEmpty
+        ? node.now
+        : node.displayType;
+
+    final delayWidget = ValueListenableBuilder<Set<String>>(
+      valueListenable: ctrl.testingNodes,
+      builder: (context, testingSet, _) {
+        final testing = testingSet.contains(node.name);
+        return ValueListenableBuilder<int?>(
+          valueListenable: delayListenable,
+          builder: (context, delay, _) {
+            return ui.PressRegion(
+              onTap: testing || node.isBuiltin
+                  ? null
+                  : () => unawaited(() async {
+                        final res = await ctrl.testSingleProxyDelayAction(
+                          node.name,
+                        );
+                        if (context.mounted && !res.ok) {
+                          showActionToast(context, res);
+                        }
+                      }()),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 6),
+                child: _buildDelayIndicator(context, testing, delay),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    final Widget inner = singleRow
+        ? Row(
+            spacing: 10,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  spacing: 3,
+                  children: [
+                    Text(
+                      node.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ui.AppTextStyle.subheadline.of(
+                        context,
+                        emphasized: true,
+                      ),
+                    ),
+                    Row(
+                      spacing: 6,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ui.AppTextStyle.caption1
+                                .of(context)
+                                .copyWith(color: cs.onSurfaceVariant),
+                          ),
+                        ),
+                        if (node.udp)
+                          Text(
+                            'UDP',
+                            style: ui.AppTextStyle.caption2
+                                .of(context, emphasized: true)
+                                .copyWith(
+                                  color: cs.onSurfaceVariant
+                                      .withValues(alpha: 0.72),
+                                ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              delayWidget,
+              if (selected) _SelectedCheckBadge(cs: cs),
+            ],
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                spacing: 6,
+                children: [
+                  Expanded(
+                    child: Text(
+                      node.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: (compact
+                              ? ui.AppTextStyle.footnote
+                              : ui.AppTextStyle.subheadline)
+                          .of(context, emphasized: true),
+                    ),
+                  ),
+                  if (selected) _SelectedCheckBadge(cs: cs),
+                ],
+              ),
+              Row(
+                spacing: 4,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ui.AppTextStyle.caption2
+                          .of(context)
+                          .copyWith(
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.85),
+                          ),
+                    ),
+                  ),
+                  delayWidget,
+                ],
+              ),
+            ],
+          );
+
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        shape: shape,
+        color: const Color(0x00000000),
+      ),
+      child: ui.PressSurface(
+        fill: fill,
+        shape: shape,
+        onPressed: onSelect,
+        child: Container(
+          decoration: ShapeDecoration(
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(radius),
+              side: BorderSide(
+                color: selected
+                    ? cs.primary.withValues(alpha: 0.58)
+                    : (nestedInCard
+                          ? cs.onSurface.withValues(alpha: dark ? 0.08 : 0.06)
+                          : const Color(0x00000000)),
+                width: selected ? 1.2 : 0.6,
+              ),
+            ),
+          ),
+          padding: EdgeInsets.fromLTRB(
+            compact ? 9 : 11,
+            compact ? 9 : 10,
+            compact ? 7 : 9,
+            compact ? 7 : 8,
+          ),
+          child: inner,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDelayIndicator(
+    BuildContext context,
+    bool testing,
+    int? delay,
+  ) {
+    final cs = context.colorScheme;
+    if (testing) {
+      return const ui.ActivityIndicator(size: 14);
+    }
+    if (delay == null) {
+      return ui.GlyphIcon(AppIcons.bolt, size: 15, color: cs.primary);
+    }
+    if (delay <= 0) {
+      return Text(
+        '超时',
+        style: ui.AppTextStyle.caption1
+            .of(context, emphasized: true)
+            .copyWith(color: cs.destructive),
+      );
+    }
+    final color = delay < 200
+        ? cs.success
+        : (delay < 600 ? cs.warning : cs.destructive);
+    return Text(
+      '$delay ms',
+      style: ui.AppTextStyle.caption1
+          .of(context, emphasized: true)
+          .toTabular
+          .copyWith(color: color),
+    );
+  }
+}
+
+class _SelectedCheckBadge extends StatelessWidget {
+  const _SelectedCheckBadge({required this.cs});
+  final ui.ColorScheme cs;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 22,
+      height: 22,
+      decoration: ShapeDecoration(
+        color: cs.primary,
+        shape: ui.AppShape.full,
+      ),
+      alignment: Alignment.center,
+      child: ui.GlyphIcon(
+        ui.Glyphs.check,
+        size: 13,
+        color: cs.onPrimary,
+      ),
+    );
+  }
+}
