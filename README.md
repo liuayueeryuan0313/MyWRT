@@ -22,7 +22,8 @@
 ---
 
 本项目在设计时参考了Flclash且部分功能借助了Maofan接口实现，在此感谢这些项目的开发与维护！
-！务必安装必要依赖luci-theme-maofan 
+
+务必安装必要依赖luci-theme-maofan 
 sh -c "$(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh || wget -qO- https://ghfast.top/https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh)"
 
 ## 简介
