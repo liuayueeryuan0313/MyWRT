@@ -1,0 +1,24 @@
+name: 文档改进
+description: 指出文档中的错误、旧说明或缺失步骤。
+title: '[文档] '
+labels: [documentation, 'status: needs triage']
+body:
+  - type: input
+    id: location
+    attributes:
+      label: 文档位置
+      description: 提供页面链接、文件路径或章节名。缺少文档时请填写主题。
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 需要改进的内容
+      description: 说明哪句话或哪个步骤容易误解，或目前缺少什么信息。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议写法或参考资料
+      description: 可补充正确的操作步骤、适用版本或参考链接。

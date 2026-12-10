@@ -1,0 +1,59 @@
+name: 路由器兼容性
+description: 反馈特定路由器、固件或插件上的连接、识别或操作异常。
+title: '[兼容性] '
+labels: ['compatibility', 'status: needs triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先查看[运行环境与依赖说明](https://github.com/liuayueeryuan0313/MyWRT#运行环境与依赖说明)。请对截图和日志脱敏，避免公开密码、SSH 私钥、会话令牌、订阅链接或整份路由器配置。
+  - type: input
+    id: app-environment
+    attributes:
+      label: MyWRT 与 Android 版本
+      placeholder: MyWRT v1.5.9，Android 15
+    validations:
+      required: true
+  - type: input
+    id: router
+    attributes:
+      label: 路由器型号与硬件版本
+      description: 如果知道硬件版本或固件目标平台，可以一起填写。
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: 固件名称与完整版本
+      description: 第三方固件请注明发行者和构建号。版本可从 LuCI 状态总览复制。
+      placeholder: ImmortalWrt 24.10.1
+    validations:
+      required: true
+  - type: textarea
+    id: router-services
+    attributes:
+      label: 涉及的插件与连接方式
+      description: 按需填写 MaoFan、OpenClash、Mihomo 等版本，HTTP 或 HTTPS、局域网或远程连接，以及是否启用 SSH。仅填写与问题有关的信息。
+  - type: textarea
+    id: symptoms
+    attributes:
+      label: 操作步骤、实际现象和预期结果
+      description: 写明出错的页面、操作和报错，能提供复现频率时也请注明。
+    validations:
+      required: true
+  - type: dropdown
+    id: luci-result
+    attributes:
+      label: 同一操作在 LuCI 中的表现
+      options:
+        - LuCI 可以正常完成
+        - LuCI 也出现异常
+        - LuCI 没有对应操作
+        - 尚未测试或无法访问 LuCI
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 相关日志或其他环境对照
+      description: 可补充脱敏后的错误、截图，或其他手机、路由器、固件版本的对照结果。

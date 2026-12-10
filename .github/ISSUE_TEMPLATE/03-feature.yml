@@ -1,0 +1,27 @@
+name: 功能建议
+description: 建议新增功能或改善现有操作流程。
+title: '[建议] '
+labels: [enhancement, 'status: needs triage']
+body:
+  - type: markdown
+    attributes:
+      value: 请先搜索[已有 Issue](https://github.com/liuayueeryuan0313/MyWRT/issues?q=is%3Aissue)。如果已有讨论，欢迎在那里补充你的使用场景。
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 使用场景
+      description: 描述你想完成的事情，以及现有流程遇到的限制。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望支持的行为
+      description: 写明希望在哪个页面、以什么方式完成操作。涉及局域网、远程访问或特定固件时，请注明条件。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 当前做法、参考或补充说明
+      description: 欢迎提供相关 Issue、LuCI 功能、插件或其他参考链接。

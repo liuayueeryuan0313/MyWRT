@@ -1,0 +1,61 @@
+name: 应用故障
+description: 反馈崩溃、卡顿、界面异常或现有功能行为错误。
+title: '[故障] '
+labels: [bug, 'status: needs triage']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先搜索[已有 Issue](https://github.com/liuayueeryuan0313/MyWRT/issues?q=is%3Aissue)。日志和截图请移除密码、私钥、令牌、订阅链接、公网地址及设备标识。
+        如果问题只出现在特定固件、机型或路由器插件组合，请选「路由器兼容性」。
+  - type: input
+    id: app-version
+    attributes:
+      label: MyWRT 版本
+      description: 填写 APK 版本。自行构建时可填写 Git 提交号。
+      placeholder: v1.5.9
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: 手机型号与 Android 版本
+      placeholder: Pixel 8，Android 15
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: 使用环境
+      options:
+        - 离线测试模式
+        - 连接真实路由器
+        - 两种环境均可复现
+        - 安装或启动阶段，尚未进入应用
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从进入哪个页面开始写，列出操作顺序与复现频率。涉及真实路由器时，可补充机型、固件和相关插件版本。
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 描述异常现象，能看到报错时请提供脱敏后的原文。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 相关日志、截图或曾正常的版本
+      description: 可附脱敏后的 Android 崩溃日志、录屏，或最后一个正常的 MyWRT 版本。

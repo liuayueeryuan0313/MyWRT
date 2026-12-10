@@ -15,7 +15,7 @@
 [![Flutter](https://img.shields.io/badge/Flutter-%3E%3D3.41%20%7C%20Dart%20%3E%3D3.14-0EA5E9?style=flat-square)](https://flutter.dev)
 [![UI](https://img.shields.io/badge/UI-prism__ui%20(Open%20Source)-7C5CFF?style=flat-square)](https://github.com/chen08209/prism_ui)
 
-[功能概览](#核心功能) · [依赖与兼容性](#运行环境与依赖说明) · [下载安装](#下载与快速上手) · [技术架构](#技术架构与目录结构) · [源码构建](#从源码构建)
+[功能概览](#核心功能) · [依赖与兼容性](#运行环境与依赖说明) · [下载安装](#下载与快速上手) · [问题反馈](#问题反馈) · [技术架构](#技术架构与目录结构) · [源码构建](#从源码构建)
 
 </div>
 
@@ -109,6 +109,15 @@
 2. 打开应用：
    - **连接真实路由器**：输入路由器管理地址（如 `http://192.168.1.1` 或 `http://10.0.0.1`）、用户名（默认 `root`）与密码；推荐展开高级选项一并填写 SSH 密码或私钥。
    - **立即试用（无需路由器）**：点击登录页的 **「离线测试模式」**，即可直接进入模拟路由器体验完整功能。
+
+---
+
+## 问题反馈
+
+反馈前请查看[运行环境与依赖说明](#运行环境与依赖说明)，并在 [GitHub Issues](https://github.com/liuayueeryuan0313/MyWRT/issues?q=is%3Aissue) 搜索同类问题。已有相关 Issue 时，可以在原帖补充版本、环境或复现信息。
+
+- [新建 Issue](https://github.com/liuayueeryuan0313/MyWRT/issues/new/choose)可提交应用故障、路由器兼容性问题、功能建议、文档改进和使用求助。填写方式和处理规则见[问题反馈指南](CONTRIBUTING.md)。
+- 涉及账号凭据、权限绕过或其他安全漏洞，请使用 [GitHub 私密漏洞报告](https://github.com/liuayueeryuan0313/MyWRT/security/advisories/new)，详见[安全政策](SECURITY.md)。
 
 ---
 
