@@ -21,6 +21,7 @@
 
 ---
 
+本项目在设计时参考了Flclash且部分功能借助了Maofan接口实现，在此感谢这些项目的开发与维护！
 ## 简介
 
 **MyWRT** 是一款面向 OpenWrt / ImmortalWrt 路由器的原生 Android 管理客户端。应用直接通过路由器端 `uhttpd + rpcd (/ubus)` 接口与内置原生 SSH 通信，彻底告别在手机浏览器中缩放、反复登录 LuCI 网页后台的卡顿体验。
