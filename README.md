@@ -8,7 +8,7 @@
 
 **全原生 OpenWrt / ImmortalWrt 移动端路由管家**
 
-基于 Flutter 与开源 [`prism_ui`](https://github.com/chen08209/prism_ui) 液态玻璃组件库构建 · 零 Material 3 · 零 WebView 套壳
+基于 Flutter 与开源 [`prism_ui`](https://github.com/chen08209/prism_ui) 液态玻璃组件库构建 · 零 WebView 套壳
 
 [![Release](https://img.shields.io/github/v/release/liuayueeryuan0313/MyWRT?style=flat-square&color=2563EB&label=Release)](https://github.com/liuayueeryuan0313/MyWRT/releases)
 [![Platform](https://img.shields.io/badge/Android-7.0%2B%20(arm64--v8a)-10B981?style=flat-square)](https://github.com/liuayueeryuan0313/MyWRT/releases)
