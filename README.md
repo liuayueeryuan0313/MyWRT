@@ -26,7 +26,7 @@
 
 **MyWRT** 是一款面向 OpenWrt / ImmortalWrt 路由器的原生 Android 管理客户端。应用直接通过路由器端 `uhttpd + rpcd (/ubus)` 接口与内置原生 SSH 通信，彻底告别在手机浏览器中缩放、反复登录 LuCI 网页后台的卡顿体验。
 
-界面层基于开源 [`prism_ui`](https://github.com/chen08209/prism_ui) 液态玻璃组件库与自定义着色器渲染（`uses-material-design: false`），并针对高刷新率交互、后台 Isolate JSON 解析与离线演示模式做了完整适配。
+界面层基于开源 [`prism_ui`](https://github.com/chen08209/prism_ui) 液态玻璃组件库与自定义着色器渲染，并针对高刷新率交互、后台 Isolate JSON 解析与离线演示模式做了完整适配。
 
 > [!IMPORTANT]
 > **路由器端运行依赖说明（请务必阅读）**
