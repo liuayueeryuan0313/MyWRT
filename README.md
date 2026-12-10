@@ -9,8 +9,6 @@
 **全原生 OpenWrt / ImmortalWrt 移动端路由管家**
 
 基于 Flutter 与开源 [`prism_ui`](https://github.com/chen08209/prism_ui) 液态玻璃组件库构建 · 零 WebView 套壳
-！务必安装必要依赖luci-theme-maofan 
-sh -c "$(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh || wget -qO- https://ghfast.top/https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh)"
 
 [![Release](https://img.shields.io/github/v/release/liuayueeryuan0313/MyWRT?style=flat-square&color=2563EB&label=Release)](https://github.com/liuayueeryuan0313/MyWRT/releases)
 [![Platform](https://img.shields.io/badge/Android-7.0%2B%20(arm64--v8a)-10B981?style=flat-square)](https://github.com/liuayueeryuan0313/MyWRT/releases)
@@ -24,6 +22,9 @@ sh -c "$(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/huladab
 ---
 
 本项目在设计时参考了Flclash且部分功能借助了Maofan接口实现，在此感谢这些项目的开发与维护！
+！务必安装必要依赖luci-theme-maofan 
+sh -c "$(curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh || wget -qO- https://ghfast.top/https://raw.githubusercontent.com/huladabang/luci-theme-maofan/main/install.sh)"
+
 ## 简介
 
 **MyWRT** 是一款面向 OpenWrt / ImmortalWrt 路由器的原生 Android 管理客户端。应用直接通过路由器端 `uhttpd + rpcd (/ubus)` 接口与内置原生 SSH 通信，彻底告别在手机浏览器中缩放、反复登录 LuCI 网页后台的卡顿体验。
