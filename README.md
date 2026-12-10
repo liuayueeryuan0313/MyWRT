@@ -165,6 +165,14 @@ flutter build apk --release --target-platform android-arm64
 
 ---
 
+## 许可证
+
+MyWRT 自有源码采用 [Apache License 2.0](LICENSE)。第三方代码适用各自的许可证。
+
+随仓库提供的 `prism_ui` 采用 [GPL-3.0](packages/prism_ui/LICENSE)，其第三方代码声明见 [NOTICE](packages/prism_ui/NOTICE)。分发与 `prism_ui` 组合构建的应用时，适用 GPL-3.0 对组合发布的要求。
+
+---
+
 ## 致谢
 
 - [**prism_ui**](https://github.com/chen08209/prism_ui) — 提供核心 iOS 风格液态玻璃组件库与 HCT 单色主题引擎
