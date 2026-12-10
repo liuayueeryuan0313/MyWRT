@@ -2088,7 +2088,8 @@ enum DashboardCardId {
   wan('wan', '上网与接口', false),
   systemLoad('systemLoad', '系统负载', false),
   ports('ports', '网口与加速', false),
-  openclash('openclash', 'OpenClash', false);
+  openclash('openclash', 'OpenClash', false),
+  passwall('passwall', 'PassWall', false);
 
   const DashboardCardId(this.key, this.label, this.isHalf);
   final String key;

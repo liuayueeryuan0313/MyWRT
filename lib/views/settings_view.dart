@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart' as ui;
 import 'package:prism_ui/prism_ui.dart' as ui;
 
+import '../data/app_logger.dart';
 import '../data/format_utils.dart';
 import '../data/models.dart';
 import '../data/router_store.dart';
@@ -11,8 +13,20 @@ import '../ui/app_icons.dart';
 import '../ui/dashboard_chrome.dart';
 import 'router_manager_sheet.dart';
 
-/// Top-right Settings screen: App Settings only (appearance, refresh interval,
-/// multi-router quick management, and MyWRT app version info).
+Future<void> _openExternalLink(
+  BuildContext context,
+  RouterStore store,
+  String url, {
+  required String label,
+}) async {
+  final opened = await store.prefs.openUrl(url);
+  if (!opened && context.mounted) {
+    await copyWithToast(context, label, url);
+  }
+}
+
+/// Top-right Settings screen: Appearance entry, App Update Check, About,
+/// refresh interval, and multi-router quick management.
 class AppSettingsPage extends StatefulWidget {
   const AppSettingsPage({super.key, required this.store});
 
@@ -36,6 +50,69 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
     await widget.store.logout();
   }
 
+  Future<void> _manualCheckUpdate() async {
+    final res = await widget.store.checkAppUpdate(silent: false);
+    if (!mounted) return;
+    showToast(
+      context,
+      res.message,
+      level: !res.ok
+          ? ui.BannerLevel.error
+          : (res.hasUpdate ? ui.BannerLevel.success : ui.BannerLevel.info),
+    );
+  }
+
+  String _themeModeLabel(String key) => switch (key) {
+    'light' => '浅色',
+    'dark' => '深色',
+    _ => '跟随系统',
+  };
+
+  String _seedPresetLabel(int argb) {
+    for (final (name, value) in themeSeedPresets) {
+      if (value == argb) return name;
+    }
+    return '自定义';
+  }
+
+  Future<void> _exportAppLogs() async {
+    await AppLogger.instance.flush();
+    final content = AppLogger.instance.buildExportText();
+    final fileName = AppLogger.instance.suggestedExportFileName();
+    try {
+      final tmp = File('${Directory.systemTemp.path}/$fileName');
+      await tmp.writeAsString(content);
+      final saved = await widget.store.prefs.saveFile(
+        srcPath: tmp.path,
+        fileName: fileName,
+        mimeType: 'text/plain',
+      );
+      try {
+        await tmp.delete();
+      } catch (_) {}
+      if (!mounted) return;
+      if (saved) {
+        showToast(context, '已导出日志 $fileName', level: ui.BannerLevel.success);
+        return;
+      }
+    } catch (_) {}
+    if (!mounted) return;
+    await copyWithToast(context, '最近 3 次启动日志', content);
+  }
+
+  void _openAppLogsSheet() {
+    dismissKeyboardFocus();
+    unawaited(
+      ui.showSheet<void>(
+        context: context,
+        builder: (_) => _AppLaunchLogsSheet(
+          store: widget.store,
+          onExport: _exportAppLogs,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
@@ -43,10 +120,12 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
     final listenable = Listenable.merge([
       store.appRevision,
       store.profilesRevision,
+      AppLogger.instance.revision,
     ]);
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('应用设置'),
@@ -69,75 +148,59 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
 
   Widget _buildAppSettings(BuildContext context, RouterStore store) {
     final cs = context.colorScheme;
+    final latest = store.latestAppRelease;
+    final updateStatusText = store.checkingAppUpdate
+        ? '正在检查最新版本…'
+        : store.hasAppUpdate && latest != null
+        ? '发现新版本 v${latest.version}（当前 v${store.appVersionName}）'
+        : store.appUpdateCheckError != null
+        ? store.appUpdateCheckError!
+        : latest != null
+        ? '当前已是最新版本 (v${store.appVersionName})'
+        : '点击检查 GitHub Releases 最新版本';
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 12,
       children: [
+        // 1. 外观入口
+        DashboardCard(
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+          child: _SettingsNavRow(
+            glyph: AppIcons.palette,
+            title: '外观',
+            subtitle: '主题模式、配色方案、液态玻璃与纯黑背景',
+            trailingText:
+                '${_themeModeLabel(store.themeModeKey)} · ${_seedPresetLabel(store.seedArgb)}',
+            onTap: () => Navigator.of(context).push(
+              ui.CardPageRoute<void>(
+                builder: (_) => AppearanceSettingsPage(store: store),
+              ),
+            ),
+          ),
+        ),
+
+        // 2. 检查更新（自动开关 + 手动检查）
         DashboardCard(
           padding: const EdgeInsets.all(18),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 14,
+            spacing: 12,
             children: [
-              const CardSectionTitle(title: '外观', glyph: AppIcons.palette),
-              ui.SegmentedControl<String>(
-                size: ui.TonalButtonSize.section,
-                stretches: true,
-                value: store.themeModeKey,
-                segments: const [
-                  ('system', '跟随系统'),
-                  ('light', '浅色'),
-                  ('dark', '深色'),
-                ],
-                onChanged: store.setThemeModeKey,
-              ),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  for (final (name, argb) in themeSeedPresets)
-                    _SeedSwatch(
-                      label: name,
-                      color: Color(argb),
-                      selected: store.seedArgb == argb,
-                      onTap: () => store.setSeedArgb(argb),
-                    ),
-                ],
-              ),
-              ui.SegmentedControl<String>(
-                size: ui.TonalButtonSize.compact,
-                stretches: true,
-                value: store.colorStyleKey,
-                segments: const [
-                  ('vivid', '鲜艳'),
-                  ('soft', '柔和'),
-                  ('tinted', '轻染'),
-                  ('monochrome', '单色'),
-                ],
-                onChanged: store.setColorStyleKey,
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                spacing: 6,
-                children: [
-                  Text(
-                    '液态玻璃',
-                    style: ui.AppTextStyle.footnote
-                        .of(context, emphasized: true)
-                        .copyWith(color: cs.onSurfaceVariant),
-                  ),
-                  ui.SegmentedControl<String>(
-                    size: ui.TonalButtonSize.compact,
-                    stretches: true,
-                    value: store.glassQualityKey,
-                    segments: const [
-                      ('standard', '标准'),
-                      ('ultra', '超清'),
-                      ('off', '关闭'),
-                    ],
-                    onChanged: store.setGlassQualityKey,
-                  ),
-                ],
+              CardSectionTitle(
+                title: '检查更新',
+                glyph: AppIcons.download,
+                trailing: store.hasAppUpdate && latest != null
+                    ? StatusPill(
+                        label: '新版本 v${latest.version}',
+                        tone: StatusTone.success,
+                        compact: true,
+                      )
+                    : StatusPill(
+                        label: 'v${store.appVersionName}',
+                        tone: StatusTone.muted,
+                        compact: true,
+                      ),
               ),
               DashboardBlock(
                 padding: const EdgeInsets.symmetric(
@@ -145,26 +208,224 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
                   vertical: 8,
                 ),
                 child: Row(
+                  spacing: 12,
                   children: [
                     Expanded(
-                      child: Text(
-                        'OLED 纯黑深色背景',
-                        style: ui.AppTextStyle.subheadline.of(
-                          context,
-                          emphasized: true,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: 2,
+                        children: [
+                          Text(
+                            '每次打开自动检查更新',
+                            style: ui.AppTextStyle.subheadline.of(
+                              context,
+                              emphasized: true,
+                            ),
+                          ),
+                          Text(
+                            '启动 MyWRT 时静默检查是否有新版本发布',
+                            style: ui.AppTextStyle.caption1
+                                .of(context)
+                                .copyWith(color: cs.onSurfaceVariant),
+                          ),
+                        ],
                       ),
                     ),
                     ui.Switch(
-                      value: store.pureBlack,
-                      onChanged: store.setPureBlack,
+                      value: store.autoCheckAppUpdate,
+                      onChanged: (v) =>
+                          unawaited(store.setAutoCheckAppUpdate(v)),
                     ),
                   ],
                 ),
               ),
+              DashboardBlock(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                child: Row(
+                  spacing: 10,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: 2,
+                        children: [
+                          Text(
+                            '手动检查更新',
+                            style: ui.AppTextStyle.subheadline.of(
+                              context,
+                              emphasized: true,
+                            ),
+                          ),
+                          Text(
+                            updateStatusText,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: ui.AppTextStyle.caption1
+                                .of(context)
+                                .copyWith(
+                                  color: store.hasAppUpdate
+                                      ? cs.success
+                                      : (store.appUpdateCheckError != null
+                                            ? cs.destructive
+                                            : cs.onSurfaceVariant),
+                                ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (store.checkingAppUpdate)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 12),
+                        child: ui.ActivityIndicator(size: 18),
+                      )
+                    else
+                      ui.TonalButton(
+                        label: '立即检查',
+                        size: ui.TonalButtonSize.compact,
+                        onPressed: _manualCheckUpdate,
+                      ),
+                  ],
+                ),
+              ),
+              if (store.hasAppUpdate && latest != null)
+                DashboardBlock(
+                  fill: cs.primaryContainer.withValues(alpha: 0.42),
+                  padding: const EdgeInsets.all(13),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 8,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              latest.name.isNotEmpty
+                                  ? latest.name
+                                  : 'MyWRT v${latest.version}',
+                              style: ui.AppTextStyle.subheadline.of(
+                                context,
+                                emphasized: true,
+                              ),
+                            ),
+                          ),
+                          if (latest.publishedDate.isNotEmpty)
+                            Text(
+                              latest.publishedDate,
+                              style: ui.AppTextStyle.caption2
+                                  .of(context)
+                                  .toTabular
+                                  .copyWith(color: cs.onSurfaceVariant),
+                            ),
+                        ],
+                      ),
+                      if (latest.notes.isNotEmpty)
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: 3,
+                          children: [
+                            for (final line in latest.notes.take(4))
+                              Text(
+                                '• $line',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: ui.AppTextStyle.caption1
+                                    .of(context)
+                                    .copyWith(color: cs.onSurfaceVariant),
+                              ),
+                          ],
+                        ),
+                      Row(
+                        spacing: 8,
+                        children: [
+                          Expanded(
+                            child: ui.FilledButton(
+                              onPressed: () => unawaited(
+                                _openExternalLink(
+                                  context,
+                                  store,
+                                  latest.apkDownloadUrl ?? latest.htmlUrl,
+                                  label: '安装包下载链接',
+                                ),
+                              ),
+                              child: const Text('前往下载'),
+                            ),
+                          ),
+                          ui.TonalButton(
+                            label: '发布页',
+                            onPressed: () => unawaited(
+                              _openExternalLink(
+                                context,
+                                store,
+                                latest.htmlUrl,
+                                label: '发布页链接',
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
             ],
           ),
         ),
+
+        // 3. 关于入口
+        DashboardCard(
+          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+          child: _SettingsNavRow(
+            glyph: AppIcons.globe,
+            title: '关于',
+            subtitle: '项目介绍、GitHub 主页、反馈与开源声明',
+            trailingText: store.appVersionLabel,
+            onTap: () => Navigator.of(context).push(
+              ui.CardPageRoute<void>(
+                builder: (_) => AboutPage(store: store),
+              ),
+            ),
+          ),
+        ),
+
+        // 4. 运行日志（保留最近 3 次启动日志 + 一键导出）
+        DashboardCard(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
+            children: [
+              CardSectionTitle(
+                title: '运行日志',
+                subtitle:
+                    '保留最近 ${AppLogger.maxSessions} 次启动 · 当前 ${AppLogger.instance.sessionCount} 次 / ${AppLogger.instance.totalEntryCount} 条',
+                glyph: AppIcons.logs,
+              ),
+              Row(
+                spacing: 8,
+                children: [
+                  Expanded(
+                    child: ui.TonalButton(
+                      label: '查看日志',
+                      glyph: AppIcons.listLines,
+                      size: ui.TonalButtonSize.section,
+                      onPressed: _openAppLogsSheet,
+                    ),
+                  ),
+                  Expanded(
+                    child: ui.FilledButton(
+                      onPressed: _exportAppLogs,
+                      child: const Text('导出日志'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+
+        // 4. 刷新周期与多路由管理
         DashboardCard(
           padding: const EdgeInsets.all(18),
           child: Column(
@@ -197,43 +458,11 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
         ),
         DashboardCard(
           padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-          child: Column(
-            children: [
-              _SettingsNavRow(
-                glyph: AppIcons.router,
-                title: '已保存路由器管理',
-                trailingText: '${store.routerProfiles.length} 台',
-                onTap: () => showRouterManagerSheet(context, store),
-              ),
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 16),
-                child: ui.Divider(height: 1),
-              ),
-              ui.ListRow(
-                leading: Container(
-                  width: 34,
-                  height: 34,
-                  decoration: ShapeDecoration(
-                    color: ui.SurfaceLevel.block.colorOf(cs),
-                    shape: ui.AppShape.all(11),
-                  ),
-                  alignment: Alignment.center,
-                  child: ui.GlyphIcon(
-                    AppIcons.cpu,
-                    size: 18,
-                    color: cs.primary,
-                  ),
-                ),
-                title: const Text('应用版本'),
-                trailing: Text(
-                  'MyWRT ${store.appVersionLabel}',
-                  style: ui.AppTextStyle.caption1
-                      .of(context)
-                      .toTabular
-                      .copyWith(color: cs.onSurfaceVariant),
-                ),
-              ),
-            ],
+          child: _SettingsNavRow(
+            glyph: AppIcons.router,
+            title: '已保存路由器管理',
+            trailingText: '${store.routerProfiles.length} 台',
+            onTap: () => showRouterManagerSheet(context, store),
           ),
         ),
         DashboardCard(
@@ -251,16 +480,598 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
   }
 }
 
+/// Dedicated Appearance settings page (`应用设置 -> 外观`).
+class AppearanceSettingsPage extends StatelessWidget {
+  const AppearanceSettingsPage({super.key, required this.store});
+
+  final RouterStore store;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    return ui.PrismScaffold(
+      backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
+      bar: RouterScaffoldBar(
+        showBack: true,
+        title: const Text('外观'),
+        loading: store.busyNotifier,
+      ),
+      body: ListenableBuilder(
+        listenable: store.appRevision,
+        builder: (context, _) {
+          final topPad = MediaQuery.paddingOf(context).top;
+          return ListView(
+            padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 40),
+            children: [
+              DashboardCard(
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 14,
+                  children: [
+                    const CardSectionTitle(
+                      title: '主题模式',
+                      glyph: AppIcons.palette,
+                    ),
+                    ui.SegmentedControl<String>(
+                      size: ui.TonalButtonSize.section,
+                      stretches: true,
+                      value: store.themeModeKey,
+                      segments: const [
+                        ('system', '跟随系统'),
+                        ('light', '浅色'),
+                        ('dark', '深色'),
+                      ],
+                      onChanged: store.setThemeModeKey,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              DashboardCard(
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 14,
+                  children: [
+                    const CardSectionTitle(title: '主题配色'),
+                    Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        for (final (name, argb) in themeSeedPresets)
+                          _SeedSwatch(
+                            label: name,
+                            color: Color(argb),
+                            selected: store.seedArgb == argb,
+                            onTap: () => store.setSeedArgb(argb),
+                          ),
+                      ],
+                    ),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 6,
+                      children: [
+                        Text(
+                          '色彩风格',
+                          style: ui.AppTextStyle.footnote
+                              .of(context, emphasized: true)
+                              .copyWith(color: cs.onSurfaceVariant),
+                        ),
+                        ui.SegmentedControl<String>(
+                          size: ui.TonalButtonSize.compact,
+                          stretches: true,
+                          value: store.colorStyleKey,
+                          segments: const [
+                            ('vivid', '鲜艳'),
+                            ('soft', '柔和'),
+                            ('tinted', '轻染'),
+                            ('monochrome', '单色'),
+                          ],
+                          onChanged: store.setColorStyleKey,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              DashboardCard(
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 14,
+                  children: [
+                    const CardSectionTitle(title: '材质与显示'),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 6,
+                      children: [
+                        Text(
+                          '液态玻璃',
+                          style: ui.AppTextStyle.footnote
+                              .of(context, emphasized: true)
+                              .copyWith(color: cs.onSurfaceVariant),
+                        ),
+                        ui.SegmentedControl<String>(
+                          size: ui.TonalButtonSize.compact,
+                          stretches: true,
+                          value: store.glassQualityKey,
+                          segments: const [
+                            ('standard', '标准'),
+                            ('ultra', '超清'),
+                            ('off', '关闭'),
+                          ],
+                          onChanged: store.setGlassQualityKey,
+                        ),
+                      ],
+                    ),
+                    DashboardBlock(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'OLED 纯黑深色背景',
+                              style: ui.AppTextStyle.subheadline.of(
+                                context,
+                                emphasized: true,
+                              ),
+                            ),
+                          ),
+                          ui.Switch(
+                            value: store.pureBlack,
+                            onChanged: store.setPureBlack,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Dedicated About page (`应用设置 -> 关于`):
+/// Hero icon/name/version/description -> Project/Issues/Developer links ->
+/// Third-party libraries & copyright notice.
+class AboutPage extends StatelessWidget {
+  const AboutPage({super.key, required this.store});
+
+  final RouterStore store;
+
+  static const _thirdPartyLibraries =
+      <({String name, String license, String desc, String url})>[
+        (
+          name: 'Flutter & Dart SDK',
+          license: 'BSD-3-Clause',
+          desc: '跨平台原生渲染引擎与标准运行库',
+          url: 'https://flutter.dev',
+        ),
+        (
+          name: 'prism_ui',
+          license: 'Open Source',
+          desc: '由 chen08209 开源的液态玻璃组件库与 HCT 主题引擎',
+          url: 'https://github.com/chen08209/prism_ui',
+        ),
+        (
+          name: 'dartssh2',
+          license: 'MIT',
+          desc: '纯 Dart SSHv2 协议客户端与端口转发实现',
+          url: 'https://pub.dev/packages/dartssh2',
+        ),
+        (
+          name: 'xterm.dart',
+          license: 'MIT',
+          desc: 'Flutter 原生终端模拟器组件',
+          url: 'https://pub.dev/packages/xterm',
+        ),
+        (
+          name: 'OpenWrt / ImmortalWrt & MaoFan',
+          license: 'GPL / Apache',
+          desc: '路由器底层 uBus / rpcd / UCI 与 luci-app-maofan 生态支持',
+          url: 'https://openwrt.org',
+        ),
+      ];
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    return ui.PrismScaffold(
+      backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
+      bar: RouterScaffoldBar(
+        showBack: true,
+        title: const Text('关于'),
+        loading: store.busyNotifier,
+      ),
+      body: ListenableBuilder(
+        listenable: store.appRevision,
+        builder: (context, _) {
+          final topPad = MediaQuery.paddingOf(context).top;
+          return ListView(
+            padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 40),
+            children: [
+              // 1. 项目大图标、名称、版本与介绍
+              DashboardCard(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 24,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    const MyWrtBrandIcon(size: 88, radius: 24),
+                    const SizedBox(height: 14),
+                    Text(
+                      'MyWRT',
+                      style: ui.AppTextStyle.title1.of(
+                        context,
+                        emphasized: true,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    StatusPill(
+                      label: store.appVersionLabel,
+                      tone: StatusTone.info,
+                      onPressed: () => copyWithToast(
+                        context,
+                        '版本号',
+                        'MyWRT ${store.appVersionLabel}',
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      '全原生 OpenWrt / ImmortalWrt 移动端路由管家。基于 Flutter 与开源 prism_ui 液态玻璃组件库构建，通过 uBus 与原生 SSH 直连路由器，提供状态监控、终端管控、网络配置、系统运维与 OpenClash 完整管理体验。',
+                      textAlign: TextAlign.center,
+                      style: ui.AppTextStyle.footnote
+                          .of(context)
+                          .copyWith(color: cs.onSurfaceVariant, height: 1.55),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 2. 项目主页、反馈（Issues）、开发者主页
+              DashboardCard(
+                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+                child: Column(
+                  children: [
+                    _SettingsNavRow(
+                      glyph: AppIcons.globe,
+                      title: '项目主页',
+                      subtitle: 'GitHub 开源仓库与版本发布',
+                      trailingText: 'GitHub',
+                      onTap: () => unawaited(
+                        _openExternalLink(
+                          context,
+                          store,
+                          RouterStore.appProjectUrl,
+                          label: '项目主页链接',
+                        ),
+                      ),
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16),
+                      child: ui.Divider(height: 1),
+                    ),
+                    _SettingsNavRow(
+                      glyph: AppIcons.logs,
+                      title: '反馈（Issues）',
+                      subtitle: '提交问题反馈、兼容报告与功能建议',
+                      trailingText: 'Issues',
+                      onTap: () => unawaited(
+                        _openExternalLink(
+                          context,
+                          store,
+                          RouterStore.appIssuesUrl,
+                          label: 'Issues 反馈链接',
+                        ),
+                      ),
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16),
+                      child: ui.Divider(height: 1),
+                    ),
+                    _SettingsNavRow(
+                      glyph: AppIcons.link,
+                      title: '开发者主页',
+                      subtitle: '访问作者 GitHub 主页了解更多项目',
+                      trailingText: '@liuayueeryuan0313',
+                      onTap: () => unawaited(
+                        _openExternalLink(
+                          context,
+                          store,
+                          RouterStore.appDeveloperUrl,
+                          label: '开发者主页链接',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // 3. 第三方库声明
+              DashboardCard(
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 10,
+                  children: [
+                    const CardSectionTitle(
+                      title: '第三方库声明',
+                      subtitle: '感谢以下开源项目与生态支持',
+                      glyph: AppIcons.packageBox,
+                    ),
+                    for (var i = 0; i < _thirdPartyLibraries.length; i++) ...[
+                      if (i > 0) const ui.Divider(height: 1),
+                      Builder(
+                        builder: (context) {
+                          final lib = _thirdPartyLibraries[i];
+                          return ui.PressRegion(
+                            onTap: () => unawaited(
+                              _openExternalLink(
+                                context,
+                                store,
+                                lib.url,
+                                label: '${lib.name} 主页',
+                              ),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                spacing: 10,
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      spacing: 2,
+                                      children: [
+                                        Text(
+                                          lib.name,
+                                          style: ui.AppTextStyle.subheadline.of(
+                                            context,
+                                            emphasized: true,
+                                          ),
+                                        ),
+                                        Text(
+                                          lib.desc,
+                                          style: ui.AppTextStyle.caption1
+                                              .of(context)
+                                              .copyWith(
+                                                color: cs.onSurfaceVariant,
+                                              ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  StatusPill(
+                                    label: lib.license,
+                                    tone: StatusTone.muted,
+                                    compact: true,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // 4. 版权声明
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Column(
+                  spacing: 4,
+                  children: [
+                    Text(
+                      '版权声明',
+                      textAlign: TextAlign.center,
+                      style: ui.AppTextStyle.caption1
+                          .of(context, emphasized: true)
+                          .copyWith(color: cs.onSurfaceVariant),
+                    ),
+                    Text(
+                      'Copyright © 2026 MyWRT Contributors (@liuayueeryuan0313)',
+                      textAlign: TextAlign.center,
+                      style: ui.AppTextStyle.caption2
+                          .of(context)
+                          .copyWith(color: cs.onSurfaceVariant),
+                    ),
+                    Text(
+                      '本软件按“现状”提供，仅用于合法的局域网及自有 OpenWrt 路由器管理；所引用的第三方开源库版权与许可协议均归各自原作者所有。',
+                      textAlign: TextAlign.center,
+                      style: ui.AppTextStyle.caption2
+                          .of(context)
+                          .copyWith(
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                            height: 1.45,
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _AppLaunchLogsSheet extends StatefulWidget {
+  const _AppLaunchLogsSheet({
+    required this.store,
+    required this.onExport,
+  });
+
+  final RouterStore store;
+  final Future<void> Function() onExport;
+
+  @override
+  State<_AppLaunchLogsSheet> createState() => _AppLaunchLogsSheetState();
+}
+
+class _AppLaunchLogsSheetState extends State<_AppLaunchLogsSheet> {
+  int _selectedIdx = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    return ListenableBuilder(
+      listenable: AppLogger.instance.revision,
+      builder: (context, _) {
+        // Show newest launch first for easy inspection.
+        final sessions = AppLogger.instance.sessions.reversed.toList();
+        if (_selectedIdx >= sessions.length) {
+          _selectedIdx = 0;
+        }
+        final active = sessions.isNotEmpty ? sessions[_selectedIdx] : null;
+        return FlClashSheetScaffold(
+          title: '应用启动日志（最近 ${AppLogger.maxSessions} 次）',
+          pillActions: [
+            ui.IconButton(
+              tooltip: '复制全部日志',
+              onPressed: () => copyWithToast(
+                context,
+                '启动日志',
+                AppLogger.instance.buildExportText(),
+              ),
+              icon: const ui.GlyphIcon(ui.Glyphs.copy, size: 18),
+            ),
+            ui.IconButton(
+              tooltip: '导出日志文件',
+              onPressed: () => unawaited(widget.onExport()),
+              icon: const ui.GlyphIcon(AppIcons.download, size: 18),
+            ),
+          ],
+          children: [
+            Row(
+              spacing: 8,
+              children: [
+                Expanded(
+                  child: ui.FilledButton(
+                    onPressed: () => unawaited(widget.onExport()),
+                    child: const Text('导出 .log 文件'),
+                  ),
+                ),
+                ui.TonalButton(
+                  label: '清空日志',
+                  onPressed: () async {
+                    final ok = await showConfirmDialog(
+                      context,
+                      title: '清空运行日志',
+                      message: '确定清空已保留的历史启动日志？',
+                      confirmLabel: '清空',
+                      destructive: true,
+                    );
+                    if (ok) {
+                      await AppLogger.instance.clearAll();
+                    }
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (sessions.isEmpty)
+              DashboardBlock(
+                padding: const EdgeInsets.all(20),
+                child: Center(
+                  child: Text(
+                    '暂无日志记录',
+                    style: ui.AppTextStyle.footnote
+                        .of(context)
+                        .copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ),
+              )
+            else ...[
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (var i = 0; i < sessions.length; i++)
+                    ui.Chip(
+                      label: i == 0
+                          ? '本次启动 (${sessions[i].entries.length})'
+                          : '前第 $i 次 (${sessions[i].entries.length})',
+                      selected: _selectedIdx == i,
+                      onPressed: () => setState(() => _selectedIdx = i),
+                    ),
+                ],
+              ),
+              if (active != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  '启动时间：${active.startedAt} · ${active.appVersion} (${active.platform})',
+                  style: ui.AppTextStyle.caption1
+                      .of(context)
+                      .toTabular
+                      .copyWith(color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: 8),
+                DashboardCard(
+                  radius: 18,
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 5,
+                    children: [
+                      for (final line in active.entries.reversed)
+                        Text(
+                          line,
+                          style: ui.AppTextStyle.caption2
+                              .of(context)
+                              .copyWith(
+                                fontFamily: 'monospace',
+                                color: line.contains('[ERROR]')
+                                    ? cs.destructive
+                                    : (line.contains('[WARN]')
+                                          ? cs.warning
+                                          : cs.onSurfaceVariant),
+                              ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ],
+        );
+      },
+    );
+  }
+}
+
 class _SettingsNavRow extends StatelessWidget {
   const _SettingsNavRow({
     required this.glyph,
     required this.title,
+    this.subtitle = '',
     this.trailingText = '',
     required this.onTap,
   });
 
   final ui.Glyph glyph;
   final String title;
+  final String subtitle;
   final String trailingText;
   final VoidCallback onTap;
 
@@ -283,17 +1094,22 @@ class _SettingsNavRow extends StatelessWidget {
           child: ui.GlyphIcon(glyph, size: 18, color: cs.primary),
         ),
         title: Text(title),
+        subtitle: subtitle.isNotEmpty ? Text(subtitle) : null,
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           spacing: 6,
           children: [
             if (trailingText.isNotEmpty)
-              Text(
-                trailingText,
-                style: ui.AppTextStyle.caption1
-                    .of(context)
-                    .toTabular
-                    .copyWith(color: cs.onSurfaceVariant),
+              Flexible(
+                child: Text(
+                  trailingText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ui.AppTextStyle.caption1
+                      .of(context)
+                      .toTabular
+                      .copyWith(color: cs.onSurfaceVariant),
+                ),
               ),
             ui.GlyphIcon(
               ui.Glyphs.chevronForward,
@@ -424,6 +1240,7 @@ class _ServicesPageState extends State<ServicesPage> {
     final store = widget.store;
     final cs = context.colorScheme;
     return ui.PrismScaffold(
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('系统服务'),
@@ -664,6 +1481,7 @@ class _SyslogPageState extends State<SyslogPage> {
     final store = widget.store;
     final cs = context.colorScheme;
     return ui.PrismScaffold(
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('系统日志'),
@@ -1134,6 +1952,7 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('MaoFan 面板配置'),

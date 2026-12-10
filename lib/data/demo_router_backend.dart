@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'mihomo_client.dart';
 import 'models.dart';
 import 'openclash_models.dart';
+import 'router_file_service.dart';
 
 /// Complete, stateful, zero-network in-memory OpenWrt + MaoFan + OpenClash +
 /// Mihomo + SSH simulator powering the Test Mode ("测试路由器") experience.
@@ -54,6 +55,7 @@ class DemoRouterBackend {
   // ---- Virtual filesystem ----
   late Map<String, String> _files;
   final Map<String, Uint8List> _binaryFiles = {};
+  late final fileManager = DemoRouterFileService(_files, _binaryFiles);
 
   // ---- Services (rc.list / rc.init) ----
   late Map<String, Map<String, dynamic>> _services;
@@ -139,6 +141,7 @@ class DemoRouterBackend {
 
     _services = {
       'openclash': {'enabled': true, 'running': true, 'start': 99},
+      'passwall': {'enabled': true, 'running': true, 'start': 99},
       'maofan-collector': {'enabled': true, 'running': true, 'start': 95},
       'miniupnpd': {'enabled': true, 'running': true, 'start': 94},
       'samba4': {'enabled': true, 'running': true, 'start': 60},
@@ -422,6 +425,86 @@ class DemoRouterBackend {
           'comment': '禁止特权端口映射',
         },
       },
+      'passwall': {
+        'global': {
+          '.type': 'global',
+          'enabled': '1',
+          'tcp_node': 'pw_hk_01',
+          'udp_node': 'same',
+          'tcp_proxy_mode': 'chnroute',
+          'udp_proxy_mode': 'chnroute',
+          'localhost_proxy': '1',
+          'client_proxy': '1',
+          'dns_shunt': 'chinadns-ng',
+          'remote_dns': '1.1.1.1',
+        },
+        'pw_hk_01': {
+          '.type': 'nodes',
+          'remarks': '🇭🇰 香港 IEPL 01',
+          'type': 'Xray',
+          'protocol': 'vless',
+          'address': 'hk01.demo.mywrt.local',
+          'port': '443',
+          'group': '高速专线主订阅',
+        },
+        'pw_hk_02': {
+          '.type': 'nodes',
+          'remarks': '🇭🇰 香港 BGP 02',
+          'type': 'Xray',
+          'protocol': 'trojan',
+          'address': 'hk02.demo.mywrt.local',
+          'port': '443',
+          'group': '高速专线主订阅',
+        },
+        'pw_jp_01': {
+          '.type': 'nodes',
+          'remarks': '🇯🇵 日本东京 01',
+          'type': 'Xray',
+          'protocol': 'vless',
+          'address': 'jp01.demo.mywrt.local',
+          'port': '443',
+          'group': '高速专线主订阅',
+        },
+        'pw_sg_01': {
+          '.type': 'nodes',
+          'remarks': '🇸🇬 新加坡专线 01',
+          'type': 'Sing-Box',
+          'protocol': 'hysteria2',
+          'address': 'sg01.demo.mywrt.local',
+          'port': '8443',
+          'group': '高速专线主订阅',
+        },
+        'pw_us_01': {
+          '.type': 'nodes',
+          'remarks': '🇺🇸 美国洛杉矶 01',
+          'type': 'Xray',
+          'protocol': 'vmess',
+          'address': 'us01.demo.mywrt.local',
+          'port': '443',
+          'group': '流媒体备用订阅',
+        },
+        'pw_manual_01': {
+          '.type': 'nodes',
+          'remarks': '自建家宽节点',
+          'type': 'Sing-Box',
+          'protocol': 'vless',
+          'address': 'home.demo.mywrt.local',
+          'port': '443',
+          'group': '手动添加',
+        },
+        'pw_sub_01': {
+          '.type': 'subscribe_list',
+          'remark': '高速专线主订阅',
+          'url': 'https://demo.sub.mywrt.local/passwall/main',
+          'enabled': '1',
+        },
+        'pw_sub_02': {
+          '.type': 'subscribe_list',
+          'remark': '流媒体备用订阅',
+          'url': 'https://demo.sub.mywrt.local/passwall/media',
+          'enabled': '1',
+        },
+      },
       'openclash': {
         'config': {
           '.type': 'openclash',
@@ -619,6 +702,10 @@ log-level: info
 2026-12-07 17:42:12 [INFO] Fake-IP + TUN (mixed) 透明代理规则写入完成
 2026-12-07 17:42:13 [INFO] 外部控制面板已就绪：0.0.0.0:9090
 2026-12-07 17:58:02 [INFO] 订阅节点健康检查完成，14/14 节点在线
+''',
+      '/tmp/log/passwall.log': '''2026-12-10 19:20:01 [INFO] PassWall 启动：加载主节点 🇭🇰 香港 IEPL 01 (VLESS)
+2026-12-10 19:20:02 [INFO] DNS 分流引擎 chinadns-ng 已就绪，远程 DNS：1.1.1.1
+2026-12-10 19:20:03 [INFO] TCP/UDP 透明代理规则写入完成（绕过大陆模式）
 ''',
       '/etc/apk/repositories.d/distfeeds.list': '''https://downloads.immortalwrt.org/releases/24.10.2/targets/mediatek/filogic/packages/packages.adb
 https://downloads.immortalwrt.org/releases/24.10.2/packages/aarch64_cortex-a53/base/packages.adb
@@ -3125,6 +3212,8 @@ start_service() { config_foreach setup_cron schedule; }
           entry['running'] = true;
           if (name == 'openclash') {
             _uci['openclash']?['config']?['enable'] = '1';
+          } else if (name == 'passwall') {
+            _uci['passwall']?['global']?['enabled'] = '1';
           } else if (name == 'autoreboot') {
             _syncAutorebootCrontab();
           }
@@ -3133,6 +3222,8 @@ start_service() { config_foreach setup_cron schedule; }
           entry['running'] = false;
           if (name == 'openclash') {
             _uci['openclash']?['config']?['enable'] = '0';
+          } else if (name == 'passwall') {
+            _uci['passwall']?['global']?['enabled'] = '0';
           } else if (name == 'autoreboot') {
             _syncAutorebootCrontab(clearOnly: true);
           }
@@ -3481,6 +3572,21 @@ start_service() { config_foreach setup_cron schedule; }
           'stderr': '',
         };
       }
+    }
+
+    if (cmd == '/usr/bin/lua' &&
+        args.isNotEmpty &&
+        args.first.contains('passwall') &&
+        args.first.contains('subscribe.lua')) {
+      final now = DateTime.now()
+          .toIso8601String()
+          .substring(0, 19)
+          .replaceFirst('T', ' ');
+      const msg = 'PassWall 订阅更新完成（共 6 个可用节点）';
+      _files['/tmp/log/passwall.log'] =
+          '${_files['/tmp/log/passwall.log'] ?? ''}$now [INFO] $msg\n';
+      _appendSyslog('passwall: $msg');
+      return {'code': 0, 'stdout': '$msg\n', 'stderr': ''};
     }
 
     if (cmd.startsWith('/usr/share/openclash/')) {

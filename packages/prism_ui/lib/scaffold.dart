@@ -59,6 +59,7 @@ class PrismScaffold extends StatelessWidget {
     this.footInset = 0,
     this.footActions,
     this.backgroundColor,
+    this.topBackdrop,
     this.resizeToAvoidBottomInset,
   });
 
@@ -78,6 +79,7 @@ class PrismScaffold extends StatelessWidget {
 
   final Widget? footActions;
   final Color? backgroundColor;
+  final Widget? topBackdrop;
   final bool? resizeToAvoidBottomInset;
 
   static final _noChange = Listenable.merge(const []);
@@ -151,6 +153,7 @@ class PrismScaffold extends StatelessWidget {
         bar: bar,
         resizeToAvoidBottomInset: resizeToAvoidBottomInset,
         backgroundColor: backgroundColor,
+        topBackdrop: topBackdrop,
         body: _BodyScope(
           child: foot == null
               ? content
@@ -524,12 +527,14 @@ class _ScaffoldFrame extends StatelessWidget {
     this.bar,
     required this.resizeToAvoidBottomInset,
     required this.backgroundColor,
+    this.topBackdrop,
     required this.body,
   });
 
   final PreferredSizeWidget? bar;
   final bool? resizeToAvoidBottomInset;
   final Color? backgroundColor;
+  final Widget? topBackdrop;
   final Widget body;
 
   @override
@@ -553,6 +558,13 @@ class _ScaffoldFrame extends StatelessWidget {
       color: backgroundColor ?? Theme.of(context).scaffoldBackgroundColor,
       child: Stack(
         children: [
+          if (topBackdrop != null)
+            Positioned(
+              left: 0,
+              top: 0,
+              right: 0,
+              child: topBackdrop!,
+            ),
           Positioned(
             left: 0,
             top: 0,
@@ -623,7 +635,9 @@ class AppBar extends StatelessWidget {
       statusBarColor: const Color(0x00000000),
       statusBarBrightness: style.statusBarBrightness,
       statusBarIconBrightness: style.statusBarIconBrightness,
-      systemStatusBarContrastEnforced: style.systemStatusBarContrastEnforced,
+      systemStatusBarContrastEnforced: false,
+      systemNavigationBarColor: const Color(0x00000000),
+      systemNavigationBarContrastEnforced: false,
     );
   }
 

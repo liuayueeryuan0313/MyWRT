@@ -63,6 +63,7 @@ class _DashboardViewState extends State<DashboardView> {
   _TrafficMode _trafficMode = _TrafficMode.live;
   bool _redialing = false;
   bool _openClashBusy = false;
+  bool _passWallBusy = false;
   late TabVisibilityListenable _viewListenable;
 
   TabVisibilityListenable _createListenable() => TabVisibilityListenable(
@@ -82,10 +83,15 @@ class _DashboardViewState extends State<DashboardView> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final store = widget.store;
-      if (store.dashboardCards.contains(DashboardCardId.openclash)) {
+      final wantsProxyCard =
+          store.dashboardCards.contains(DashboardCardId.openclash) ||
+          store.dashboardCards.contains(DashboardCardId.passwall);
+      if (wantsProxyCard) {
         if (!store.appsEverLoaded && !store.loadingApps) {
           unawaited(store.refreshApps());
-        } else if (store.openClash.running && store.proxyOutboundIp == null) {
+        } else if (store.dashboardCards.contains(DashboardCardId.openclash) &&
+            store.openClash.running &&
+            store.proxyOutboundIp == null) {
           unawaited(store.refreshProxyOutboundIp());
         }
       }
@@ -116,6 +122,16 @@ class _DashboardViewState extends State<DashboardView> {
     final res = await widget.store.controlOpenClash(action);
     if (mounted) {
       setState(() => _openClashBusy = false);
+      showActionToast(context, res);
+    }
+  }
+
+  Future<void> _controlHomePassWall(String action) async {
+    if (_passWallBusy) return;
+    setState(() => _passWallBusy = true);
+    final res = await widget.store.controlPassWall(action);
+    if (mounted) {
+      setState(() => _passWallBusy = false);
       showActionToast(context, res);
     }
   }
@@ -162,6 +178,7 @@ class _DashboardViewState extends State<DashboardView> {
     return switch (id) {
       DashboardCardId.hero => DashboardCard(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        fill: cs.primary,
         onPressed: _openHardwarePortsSheet,
         child: Row(
           children: [
@@ -169,14 +186,14 @@ class _DashboardViewState extends State<DashboardView> {
               width: 44,
               height: 44,
               decoration: ShapeDecoration(
-                color: wanUp ? cs.primaryContainer : cs.errorContainer,
+                color: cs.onPrimary.withValues(alpha: 0.18),
                 shape: ui.AppShape.all(15),
               ),
               alignment: Alignment.center,
               child: ui.GlyphIcon(
                 AppIcons.router,
                 size: 22,
-                color: wanUp ? cs.onPrimaryContainer : cs.onErrorContainer,
+                color: cs.onPrimary,
               ),
             ),
             const SizedBox(width: 12),
@@ -189,25 +206,53 @@ class _DashboardViewState extends State<DashboardView> {
                     snap.board.model,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: ui.AppTextStyle.headline.of(context),
+                    style: ui.AppTextStyle.headline
+                        .of(context)
+                        .copyWith(color: cs.onPrimary),
                   ),
                   Text(
-                    '运行 ${FormatUtils.formatUptimeCompact(snap.uptime)} · ${snap.ports.where((p) => p.up).length}/${snap.ports.length} 口连通',
+                    '运行 ${FormatUtils.formatUptimeCompact(snap.uptime)} · ${snap.temperatures.cpu != null ? '${snap.temperatures.cpu!.toStringAsFixed(1)}°C' : '--'}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ui.AppTextStyle.caption1
                         .of(context)
                         .toTabular
-                        .copyWith(color: cs.onSurfaceVariant),
+                        .copyWith(color: cs.onPrimary.withValues(alpha: 0.84)),
                   ),
                 ],
               ),
             ),
             const SizedBox(width: 8),
-            StatusPill(
-              label: wanUp ? '在线' : '离线',
-              tone: wanUp ? StatusTone.success : StatusTone.error,
-              showDot: true,
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+              decoration: ShapeDecoration(
+                color: wanUp
+                    ? cs.onPrimary.withValues(alpha: 0.20)
+                    : cs.errorContainer,
+                shape: ui.AppShape.full,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: wanUp ? cs.onPrimary : cs.error,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  Text(
+                    wanUp ? '在线' : '离线',
+                    style: ui.AppTextStyle.caption1
+                        .of(context, emphasized: true)
+                        .copyWith(
+                          color: wanUp ? cs.onPrimary : cs.onErrorContainer,
+                        ),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -474,6 +519,10 @@ class _DashboardViewState extends State<DashboardView> {
       DashboardCardId.openclash => ListenableBuilder(
         listenable: store.appsRevision,
         builder: (context, _) => _buildOpenClashMiniCard(context, store),
+      ),
+      DashboardCardId.passwall => ListenableBuilder(
+        listenable: store.appsRevision,
+        builder: (context, _) => _buildPassWallMiniCard(context, store),
       ),
     };
   }
@@ -875,6 +924,200 @@ class _DashboardViewState extends State<DashboardView> {
     );
   }
 
+  Widget _buildPassWallMiniCard(BuildContext context, RouterStore store) {
+    final cs = context.colorScheme;
+    final pw = store.passWall;
+    final cleanVer = (pw.version ?? '').trim().replaceFirst(RegExp(r'^v'), '');
+
+    return ui.OpenContainer<void>(
+      transition: ui.OpenContainerTransition.zoom,
+      closedShape: ui.AppShape.all(DashboardCorner.card),
+      closedBuilder: (context, open) => FlClashHeroDecorationCard(
+        running: pw.running,
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 14,
+          children: [
+            Row(
+              spacing: 12,
+              children: [
+                Expanded(
+                  child: ui.PressRegion(
+                    onTap: pw.installed ? open : null,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 8,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            const PassWallBrandIcon(size: 24, radius: 7),
+                            Text(
+                              pw.displayName,
+                              style: ui.AppTextStyle.headline.of(context),
+                            ),
+                            StatusPill(
+                              label: !pw.installed
+                                  ? '未安装'
+                                  : (pw.running ? '运行中' : '已停止'),
+                              tone: !pw.installed
+                                  ? StatusTone.muted
+                                  : (pw.running
+                                        ? StatusTone.success
+                                        : StatusTone.muted),
+                              showDot: pw.installed,
+                              compact: true,
+                            ),
+                          ],
+                        ),
+                        if (pw.installed)
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
+                              StatusPill(
+                                label: '模式 ${pw.modeLabel}',
+                                tone: StatusTone.info,
+                                compact: true,
+                              ),
+                              if (pw.nodeCount > 0)
+                                StatusPill(
+                                  label: '节点 ${pw.nodeCount}',
+                                  tone: StatusTone.muted,
+                                  compact: true,
+                                )
+                              else if (cleanVer.isNotEmpty)
+                                StatusPill(
+                                  label: '插件 $cleanVer',
+                                  tone: StatusTone.muted,
+                                  compact: true,
+                                ),
+                            ],
+                          )
+                        else
+                          Text(
+                            '当前路由器未检测到 PassWall 插件',
+                            style: ui.AppTextStyle.caption1
+                                .of(context)
+                                .copyWith(color: cs.onSurfaceVariant),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (pw.installed)
+                  FlClashStartToggleButton(
+                    running: pw.running,
+                    busy: _passWallBusy,
+                    size: 68,
+                    tooltip: pw.running
+                        ? '停止 ${pw.displayName}'
+                        : '启动 ${pw.displayName}',
+                    onPressed: _passWallBusy
+                        ? null
+                        : () => _controlHomePassWall(
+                            pw.running ? 'stop' : 'start',
+                          ),
+                  ),
+              ],
+            ),
+            if (pw.installed)
+              DashboardBlock(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                onPressed: open,
+                child: Row(
+                  spacing: 10,
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: ShapeDecoration(
+                        color: pw.running
+                            ? cs.primary.withValues(alpha: 0.14)
+                            : ui.SurfaceLevel.inset.colorOf(cs),
+                        shape: ui.AppShape.all(13),
+                      ),
+                      alignment: Alignment.center,
+                      child: ui.GlyphIcon(
+                        AppIcons.globe,
+                        size: 18,
+                        color: pw.running ? cs.primary : cs.onSurfaceVariant,
+                      ),
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: 2,
+                        children: [
+                          Text(
+                            !pw.running
+                                ? '代理服务未运行'
+                                : (pw.tcpNodeLabel.isNotEmpty
+                                      ? pw.tcpNodeLabel
+                                      : '未选择 TCP 主节点'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ui.AppTextStyle.subheadline.of(
+                              context,
+                              emphasized: true,
+                            ),
+                          ),
+                          Text(
+                            !pw.running
+                                ? '点击右侧按钮即可启动服务'
+                                : 'TCP 主节点 · ${pw.modeLabel}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ui.AppTextStyle.caption2
+                                .of(context)
+                                .copyWith(color: cs.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                    ui.GlyphIcon(
+                      ui.Glyphs.chevronForward,
+                      size: 15,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+            if (pw.installed)
+              Row(
+                spacing: 8,
+                children: [
+                  Expanded(
+                    child: ui.TonalButton(
+                      label: _passWallBusy ? '处理中…' : '重启服务',
+                      glyph: AppIcons.reset,
+                      size: ui.TonalButtonSize.section,
+                      onPressed: _passWallBusy
+                          ? null
+                          : () => _controlHomePassWall('restart'),
+                    ),
+                  ),
+                  Expanded(
+                    child: ui.FilledButton(
+                      onPressed: open,
+                      child: const Text('控制面板'),
+                    ),
+                  ),
+                ],
+              ),
+          ],
+        ),
+      ),
+      openBuilder: (_, _) => PassWallPage(store: store),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
@@ -904,12 +1147,28 @@ class _DashboardViewState extends State<DashboardView> {
                       textAlign: TextAlign.center,
                       style: ui.AppTextStyle.subheadline.of(context),
                     ),
-                    ui.FilledButton(
-                      onPressed: () => store.refreshSnapshot(
-                        includeHistory: true,
-                        showIndicator: true,
-                      ),
-                      child: const Text('重试'),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        if (store.lastError != null &&
+                            ErrorCodeHint.resolve(store.lastError!) != null)
+                          ui.TonalButton(
+                            label: '排查提示',
+                            onPressed: () => showErrorCodeDialog(
+                              context,
+                              message: store.lastError!,
+                            ),
+                          ),
+                        ui.FilledButton(
+                          onPressed: () => store.refreshSnapshot(
+                            includeHistory: true,
+                            showIndicator: true,
+                          ),
+                          child: const Text('重试'),
+                        ),
+                      ],
                     ),
                   ],
                 ),
@@ -955,7 +1214,14 @@ class _DashboardViewState extends State<DashboardView> {
           );
           return KeyedSubtree(
             key: ValueKey(id),
-            child: RepaintBoundary(child: card),
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onLongPress: () {
+                unawaited(HapticFeedback.mediumImpact());
+                store.setDashboardEditing(true);
+              },
+              child: RepaintBoundary(child: card),
+            ),
           );
         }
 
@@ -1051,32 +1317,47 @@ class _DashboardViewState extends State<DashboardView> {
           padding: EdgeInsets.fromLTRB(16, topPad + 8, 16, 114),
           children: [
             if (store.lastError != null) ...[
-              DashboardBlock(
-                fill: cs.errorContainer,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 8,
-                ),
-                child: Row(
-                  spacing: 10,
-                  children: [
-                    Expanded(
-                      child: Text(
-                        store.lastError!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ui.AppTextStyle.caption1
-                            .of(context)
-                            .copyWith(color: cs.onErrorContainer),
-                      ),
+              Builder(
+                builder: (context) {
+                  final errText = store.lastError!;
+                  final hasHint = ErrorCodeHint.resolve(errText) != null;
+                  return DashboardBlock(
+                    fill: cs.errorContainer,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
                     ),
-                    ui.TextButton(
-                      onPressed: () =>
-                          store.refreshSnapshot(showIndicator: true),
-                      child: const Text('重试'),
+                    onPressed: hasHint
+                        ? () => showErrorCodeDialog(context, message: errText)
+                        : null,
+                    child: Row(
+                      spacing: 8,
+                      children: [
+                        Expanded(
+                          child: Text(
+                            errText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ui.AppTextStyle.caption1
+                                .of(context)
+                                .copyWith(color: cs.onErrorContainer),
+                          ),
+                        ),
+                        if (hasHint)
+                          ui.TextButton(
+                            onPressed: () =>
+                                showErrorCodeDialog(context, message: errText),
+                            child: const Text('说明'),
+                          ),
+                        ui.TextButton(
+                          onPressed: () =>
+                              store.refreshSnapshot(showIndicator: true),
+                          child: const Text('重试'),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
+                  );
+                },
               ),
               const SizedBox(height: 12),
             ],
@@ -1152,6 +1433,36 @@ class _DashboardViewState extends State<DashboardView> {
               const SizedBox(height: 12),
             ],
             bodyContent,
+            const SizedBox(height: 16),
+            if (!editing)
+              Center(
+                child: ui.TonalButton(
+                  label: '编辑主页',
+                  glyph: AppIcons.edit,
+                  size: ui.TonalButtonSize.section,
+                  onPressed: () {
+                    unawaited(HapticFeedback.selectionClick());
+                    store.setDashboardEditing(true);
+                  },
+                ),
+              )
+            else
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                spacing: 10,
+                children: [
+                  ui.TonalButton(
+                    label: '添加卡片',
+                    glyph: AppIcons.plus,
+                    size: ui.TonalButtonSize.section,
+                    onPressed: () => showAddDashboardCardSheet(context, store),
+                  ),
+                  ui.FilledButton(
+                    onPressed: () => store.setDashboardEditing(false),
+                    child: const Text('完成编辑'),
+                  ),
+                ],
+              ),
           ],
         );
       },
@@ -1739,6 +2050,7 @@ class _EditableBentoBoardState extends State<_EditableBentoBoard>
     DashboardCardId.wan => 188,
     DashboardCardId.systemLoad => 186,
     DashboardCardId.openclash => 214,
+    DashboardCardId.passwall => 206,
     _ => 124,
   };
 
@@ -2035,6 +2347,7 @@ class _AddDashboardCardSheet extends StatelessWidget {
     DashboardCardId.systemLoad => AppIcons.cpu,
     DashboardCardId.ports => AppIcons.ethernet,
     DashboardCardId.openclash => AppIcons.openclash,
+    DashboardCardId.passwall => AppIcons.globe,
   };
 
   @override
@@ -2156,11 +2469,21 @@ class _AddCardOptionTile extends StatelessWidget {
                   shape: ui.AppShape.all(11),
                 ),
                 alignment: Alignment.center,
-                child: ui.GlyphIcon(
-                  glyph,
-                  size: 18,
-                  color: cs.onPrimaryContainer,
-                ),
+                child: switch (id) {
+                  DashboardCardId.openclash => const OpenClashBrandIcon(
+                    size: 24,
+                    radius: 7,
+                  ),
+                  DashboardCardId.passwall => const PassWallBrandIcon(
+                    size: 24,
+                    radius: 7,
+                  ),
+                  _ => ui.GlyphIcon(
+                    glyph,
+                    size: 18,
+                    color: cs.onPrimaryContainer,
+                  ),
+                },
               ),
               Container(
                 width: 26,

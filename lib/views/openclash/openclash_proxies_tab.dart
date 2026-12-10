@@ -11,6 +11,7 @@ import '../../data/openclash_models.dart';
 import '../../ui/app_icons.dart';
 import '../../ui/dashboard_chrome.dart';
 import '../../ui/perf_utils.dart';
+import 'openclash_icon_library.dart';
 import 'openclash_sheets.dart';
 
 /// Tab 1: FlClash & Zashboard Proxies & Split-Routing Panel.
@@ -393,9 +394,19 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
                     itemBuilder: (context, idx) {
                       final g = groups[idx];
                       final selected = g.name == activeGroup.name;
+                      final iconUrl = ctrl.resolveGroupIcon(g);
                       return FlClashFilterPill(
                         label: g.name,
                         selected: selected,
+                        leading: iconUrl != null
+                            ? ProxyGroupIconAvatar(
+                                url: iconUrl,
+                                size: (ctrl.proxyGroupIconSize * 0.78).clamp(
+                                  16.0,
+                                  22.0,
+                                ),
+                              )
+                            : null,
                         onTap: () => ctrl.selectGroupTab(g.name),
                       );
                     },
@@ -414,6 +425,11 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
               child: Row(
                 spacing: 8,
                 children: [
+                  if (ctrl.resolveGroupIcon(activeGroup) != null)
+                    ProxyGroupIconAvatar(
+                      url: ctrl.resolveGroupIcon(activeGroup),
+                      size: ctrl.proxyGroupIconSize.toDouble(),
+                    ),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -662,6 +678,7 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
                 final selectionLabel = chain.length > 1
                     ? chain.skip(1).join(' → ')
                     : (g.now.isNotEmpty ? g.now : '${g.all.length} 节点');
+                final groupIconUrl = ctrl.resolveGroupIcon(g);
 
                 return DashboardCard(
                   radius: 18,
@@ -669,21 +686,34 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      ui.PressRegion(
-                        onTap: () {
-                          ctrl.selectGroupTab(g.name);
-                          setState(() {
-                            if (_expandedGroups.contains(g.name)) {
-                              _expandedGroups.remove(g.name);
-                            } else {
-                              _expandedGroups.add(g.name);
-                            }
-                          });
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onLongPress: () {
+                          unawaited(HapticFeedback.mediumImpact());
+                          unawaited(
+                            showProxyGroupIconPickerSheet(context, ctrl, g),
+                          );
                         },
-                        child: Row(
-                          spacing: 8,
-                          children: [
-                            Expanded(
+                        child: ui.PressRegion(
+                          onTap: () {
+                            ctrl.selectGroupTab(g.name);
+                            setState(() {
+                              if (_expandedGroups.contains(g.name)) {
+                                _expandedGroups.remove(g.name);
+                              } else {
+                                _expandedGroups.add(g.name);
+                              }
+                            });
+                          },
+                          child: Row(
+                            spacing: 10,
+                            children: [
+                              if (groupIconUrl != null)
+                                ProxyGroupIconAvatar(
+                                  url: groupIconUrl,
+                                  size: ctrl.proxyGroupIconSize.toDouble(),
+                                ),
+                              Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 spacing: 3,
@@ -759,18 +789,19 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
                                 ),
                               ),
                             ),
-                            AnimatedRotation(
-                              turns: expanded ? 0.25 : 0.0,
-                              duration: const Duration(milliseconds: 200),
-                              curve: Curves.easeOutCubic,
-                              child: ui.GlyphIcon(
-                                AppIcons.chevronRight,
-                                size: 15,
-                                color: cs.onSurfaceVariant
-                                    .withValues(alpha: 0.7),
+                              AnimatedRotation(
+                                turns: expanded ? 0.25 : 0.0,
+                                duration: const Duration(milliseconds: 200),
+                                curve: Curves.easeOutCubic,
+                                child: ui.GlyphIcon(
+                                  AppIcons.chevronRight,
+                                  size: 15,
+                                  color: cs.onSurfaceVariant
+                                      .withValues(alpha: 0.7),
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                       AnimatedSize(
@@ -946,6 +977,7 @@ class _GroupJumpSheetState extends State<_GroupJumpSheet> {
                   builder: (context) {
                     final g = filtered[i];
                     final selected = g.name == widget.ctrl.selectedGroupName;
+                    final iconUrl = widget.ctrl.resolveGroupIcon(g);
                     return ui.PressRegion(
                       onTap: () {
                         widget.onSelect(g.name);
@@ -959,6 +991,11 @@ class _GroupJumpSheetState extends State<_GroupJumpSheet> {
                         child: Row(
                           spacing: 10,
                           children: [
+                            if (iconUrl != null)
+                              ProxyGroupIconAvatar(
+                                url: iconUrl,
+                                size: widget.ctrl.proxyGroupIconSize.toDouble(),
+                              ),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,

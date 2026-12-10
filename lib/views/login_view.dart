@@ -1,9 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
-import 'package:prism_ui/icons/icons.dart' as ui;
 import 'package:prism_ui/prism_ui.dart' as ui;
 
+import '../data/models.dart';
 import '../data/router_store.dart';
+import '../data/ssh_service.dart';
 import '../ui/app_icons.dart';
 import '../ui/dashboard_chrome.dart';
 
@@ -18,34 +21,130 @@ class LoginView extends StatefulWidget {
 
 class _LoginViewState extends State<LoginView> {
   late final TextEditingController _hostCtrl;
+  late final TextEditingController _portCtrl;
+  late final TextEditingController _sshPortCtrl;
   late final TextEditingController _userCtrl;
   late final TextEditingController _passCtrl;
+  late final TextEditingController _keyCtrl;
+  late final TextEditingController _passphraseCtrl;
+
+  bool _useHttps = false;
+  SshAuthMode _sshAuthMode = SshAuthMode.password;
   bool _remember = true;
 
   @override
   void initState() {
     super.initState();
-    _hostCtrl = TextEditingController(text: widget.store.host);
-    _userCtrl = TextEditingController(text: widget.store.username);
-    _passCtrl = TextEditingController(text: widget.store.savedPassword);
+    final active = widget.store.activeProfile;
+    final parsed = RouterProfile.parseAddressUrl(widget.store.host);
+    _useHttps = active?.useHttps ?? parsed.useHttps;
+    final initialHost = (active?.cleanHost.isNotEmpty == true)
+        ? active!.cleanHost
+        : (parsed.host.isNotEmpty ? parsed.host : '10.0.0.1');
+    final initialPort = active?.effectivePort ?? parsed.port;
+    _sshAuthMode = active?.sshAuthMode ?? SshAuthMode.password;
+    _hostCtrl = TextEditingController(text: initialHost);
+    _portCtrl = TextEditingController(text: '$initialPort');
+    _sshPortCtrl = TextEditingController(text: '${active?.sshPort ?? 22}');
+    _userCtrl = TextEditingController(
+      text: (active?.username.isNotEmpty == true)
+          ? active!.username
+          : widget.store.username,
+    );
+    _passCtrl = TextEditingController(
+      text: widget.store.savedPassword.isNotEmpty
+          ? widget.store.savedPassword
+          : (active?.password ?? ''),
+    );
+    _keyCtrl = TextEditingController(text: active?.sshPrivateKey ?? '');
+    _passphraseCtrl = TextEditingController(text: active?.sshPassphrase ?? '');
     _remember = widget.store.rememberPassword;
   }
 
   @override
   void dispose() {
     _hostCtrl.dispose();
+    _portCtrl.dispose();
+    _sshPortCtrl.dispose();
     _userCtrl.dispose();
     _passCtrl.dispose();
+    _keyCtrl.dispose();
+    _passphraseCtrl.dispose();
     super.dispose();
+  }
+
+  String _assembleBaseUrl() {
+    final raw = _hostCtrl.text.trim();
+    if (raw.isEmpty) return '';
+    final parsed = RouterProfile.parseAddressUrl(raw);
+    final hasExplicitScheme =
+        raw.startsWith('http://') || raw.startsWith('https://');
+    final useHttps = hasExplicitScheme ? parsed.useHttps : _useHttps;
+    final cleanHost = parsed.host.isNotEmpty ? parsed.host : raw;
+    final defaultPort = useHttps ? 443 : 80;
+    final typedPort = int.tryParse(_portCtrl.text.trim());
+    final effectivePort =
+        (hasExplicitScheme && raw.contains(':${parsed.port}'))
+        ? parsed.port
+        : (typedPort ?? defaultPort).clamp(1, 65535);
+    final scheme = useHttps ? 'https' : 'http';
+    final isDefault =
+        (useHttps && effectivePort == 443) ||
+        (!useHttps && effectivePort == 80);
+    return isDefault
+        ? '$scheme://$cleanHost'
+        : '$scheme://$cleanHost:$effectivePort';
+  }
+
+  Future<void> _importPrivateKeyFile() async {
+    dismissKeyboardFocus();
+    final picked = await widget.store.prefs.pickFile();
+    if (picked == null || !mounted) return;
+    try {
+      final text = await File(picked.path).readAsString();
+      if (!mounted) return;
+      _keyCtrl.text = text.trim();
+      setState(() {});
+      showToast(
+        context,
+        '已导入私钥文件 ${picked.name}',
+        level: ui.BannerLevel.success,
+      );
+    } catch (e) {
+      if (mounted) {
+        showToast(context, '读取私钥文件失败：$e', level: ui.BannerLevel.error);
+      }
+    }
   }
 
   Future<void> _submit() async {
     FocusManager.instance.primaryFocus?.unfocus();
+    final baseUrl = _assembleBaseUrl();
+    if (baseUrl.isEmpty) {
+      showToast(context, '请输入路由器 IP 或域名', level: ui.BannerLevel.error);
+      return;
+    }
+    if (_sshAuthMode == SshAuthMode.privateKey) {
+      final keyErr = SshService.validatePrivateKey(
+        _keyCtrl.text.trim(),
+        _passphraseCtrl.text,
+      );
+      if (keyErr != null) {
+        showToast(context, keyErr, level: ui.BannerLevel.error);
+        return;
+      }
+    }
+    final parsedSshPort =
+        (int.tryParse(_sshPortCtrl.text.trim()) ?? 22).clamp(1, 65535);
     final res = await widget.store.login(
-      baseUrl: _hostCtrl.text,
+      baseUrl: baseUrl,
       user: _userCtrl.text,
       password: _passCtrl.text,
       remember: _remember,
+      sshPort: parsedSshPort,
+      sshAuthMode: _sshAuthMode,
+      sshPrivateKey: _keyCtrl.text.trim(),
+      sshPassphrase: _passphraseCtrl.text,
     );
     if (mounted && !res.ok) {
       showToast(context, res.message, level: ui.BannerLevel.error);
@@ -63,172 +162,357 @@ class _LoginViewState extends State<LoginView> {
   @override
   Widget build(BuildContext context) {
     final cs = context.colorScheme;
+    final dark = cs.brightness == Brightness.dark;
     final store = widget.store;
-    return ui.Surface(
-      color: ui.SurfaceLevel.page.colorOf(cs),
-      child: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 64,
-                      height: 64,
-                      decoration: ShapeDecoration(
-                        color: cs.primaryContainer,
-                        shape: ui.AppShape.all(22),
+    final overlayStyle = SystemUiOverlayStyle(
+      statusBarColor: const Color(0x00000000),
+      statusBarIconBrightness: dark ? Brightness.light : Brightness.dark,
+      statusBarBrightness: dark ? Brightness.dark : Brightness.light,
+      systemStatusBarContrastEnforced: false,
+      systemNavigationBarColor: const Color(0x00000000),
+      systemNavigationBarContrastEnforced: false,
+    );
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: overlayStyle,
+      child: ui.Surface(
+        color: ui.SurfaceLevel.page.colorOf(cs),
+        child: ThemeGradientBackground(
+          child: SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 24,
+                ),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Center(
+                        child: MyWrtBrandIcon(size: 76, radius: 22),
                       ),
-                      alignment: Alignment.center,
-                      child: ui.GlyphIcon(
-                        AppIcons.router,
-                        size: 32,
-                        color: cs.onPrimaryContainer,
+                      const SizedBox(height: 14),
+                      Text(
+                        'MyWRT',
+                        textAlign: TextAlign.center,
+                        style: ui.AppTextStyle.title1.of(
+                          context,
+                          emphasized: true,
+                        ),
                       ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'MyWRT',
-                    textAlign: TextAlign.center,
-                    style: ui.AppTextStyle.title1.of(context, emphasized: true),
-                  ),
-                  const SizedBox(height: 22),
-                  DashboardCard(
-                    padding: const EdgeInsets.all(20),
-                    child: ui.FilledInputTheme(
-                      borderRadius: ui.AppRadius.all(16),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 13,
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: 14,
-                        children: [
-                          _FieldGroup(
-                            label: '路由器地址',
-                            child: ui.TextField(
-                              controller: _hostCtrl,
-                              keyboardType: TextInputType.url,
-                              textInputAction: TextInputAction.next,
-                              decoration: const ui.InputDecoration(
-                                hintText: 'http://10.0.0.1',
-                              ),
-                            ),
+                      const SizedBox(height: 20),
+                      DashboardCard(
+                        padding: const EdgeInsets.all(20),
+                        child: ui.FilledInputTheme(
+                          borderRadius: ui.AppRadius.all(16),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 13,
                           ),
-                          _FieldGroup(
-                            label: '账号',
-                            child: ui.TextField(
-                              controller: _userCtrl,
-                              textInputAction: TextInputAction.next,
-                              decoration: const ui.InputDecoration(
-                                hintText: 'root',
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            spacing: 14,
+                            children: [
+                              _FieldGroup(
+                                label: '连接协议',
+                                child: ui.SegmentedControl<bool>(
+                                  size: ui.TonalButtonSize.section,
+                                  stretches: true,
+                                  value: _useHttps,
+                                  segments: const [
+                                    (false, 'HTTP'),
+                                    (true, 'HTTPS'),
+                                  ],
+                                  onChanged: (v) {
+                                    setState(() {
+                                      _useHttps = v;
+                                      final curPort = _portCtrl.text.trim();
+                                      if (v && curPort == '80') {
+                                        _portCtrl.text = '443';
+                                      }
+                                      if (!v && curPort == '443') {
+                                        _portCtrl.text = '80';
+                                      }
+                                    });
+                                  },
+                                ),
                               ),
-                            ),
-                          ),
-                          _FieldGroup(
-                            label: '密码',
-                            child: ui.SecretTextFormField(
-                              controller: _passCtrl,
-                              textInputAction: TextInputAction.done,
-                              onFieldSubmitted: (_) => _submit(),
-                              decoration: const ui.InputDecoration(
-                                hintText: '输入管理员密码',
+                              Row(
+                                spacing: 10,
+                                children: [
+                                  Expanded(
+                                    flex: 2,
+                                    child: _FieldGroup(
+                                      label: 'IP / 域名',
+                                      child: ui.TextField(
+                                        controller: _hostCtrl,
+                                        keyboardType: TextInputType.url,
+                                        textInputAction: TextInputAction.next,
+                                        decoration: const ui.InputDecoration(
+                                          hintText: '10.0.0.1',
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: _FieldGroup(
+                                      label: 'Web 端口',
+                                      child: ui.TextField(
+                                        controller: _portCtrl,
+                                        keyboardType: TextInputType.number,
+                                        textInputAction: TextInputAction.next,
+                                        decoration: ui.InputDecoration(
+                                          hintText: _useHttps ? '443' : '80',
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
-                            ),
-                          ),
-                          DashboardBlock(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 10,
-                            ),
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    '记住密码并自动登录',
-                                    style: ui.AppTextStyle.subheadline.of(
-                                      context,
-                                      emphasized: true,
+                              Row(
+                                spacing: 10,
+                                children: [
+                                  Expanded(
+                                    flex: 2,
+                                    child: _FieldGroup(
+                                      label: '账号',
+                                      child: ui.TextField(
+                                        controller: _userCtrl,
+                                        textInputAction: TextInputAction.next,
+                                        decoration: const ui.InputDecoration(
+                                          hintText: 'root',
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: _FieldGroup(
+                                      label: 'SSH 端口',
+                                      child: ui.TextField(
+                                        controller: _sshPortCtrl,
+                                        keyboardType: TextInputType.number,
+                                        textInputAction: TextInputAction.next,
+                                        decoration: const ui.InputDecoration(
+                                          hintText: '22',
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              _FieldGroup(
+                                label: '路由器管理密码（uBus / SSH）',
+                                child: ui.SecretTextFormField(
+                                  controller: _passCtrl,
+                                  textInputAction:
+                                      _sshAuthMode == SshAuthMode.privateKey
+                                      ? TextInputAction.next
+                                      : TextInputAction.done,
+                                  onFieldSubmitted:
+                                      _sshAuthMode == SshAuthMode.privateKey
+                                      ? null
+                                      : (_) => _submit(),
+                                  decoration: const ui.InputDecoration(
+                                    hintText: '输入管理员密码',
+                                  ),
+                                ),
+                              ),
+                              _FieldGroup(
+                                label: 'SSH 登录方式',
+                                child: ui.SegmentedControl<SshAuthMode>(
+                                  size: ui.TonalButtonSize.section,
+                                  stretches: true,
+                                  value: _sshAuthMode,
+                                  segments: const [
+                                    (SshAuthMode.password, '密码登录'),
+                                    (SshAuthMode.privateKey, '私钥登录'),
+                                  ],
+                                  onChanged: (m) =>
+                                      setState(() => _sshAuthMode = m),
+                                ),
+                              ),
+                              if (_sshAuthMode == SshAuthMode.privateKey) ...[
+                                Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  spacing: 6,
+                                  children: [
+                                    Row(
+                                      spacing: 8,
+                                      children: [
+                                        Expanded(
+                                          child: Padding(
+                                            padding: const EdgeInsets.only(
+                                              left: 4,
+                                            ),
+                                            child: Text(
+                                              'SSH 私钥内容 (OpenSSH / PEM)',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: ui.AppTextStyle.footnote
+                                                  .of(context, emphasized: true)
+                                                  .copyWith(
+                                                    color: cs.onSurfaceVariant,
+                                                  ),
+                                            ),
+                                          ),
+                                        ),
+                                        ui.TonalChip(
+                                          label: '从文件导入',
+                                          color: cs.primaryContainer,
+                                          foregroundColor:
+                                              cs.onPrimaryContainer,
+                                          onPressed: _importPrivateKeyFile,
+                                        ),
+                                      ],
+                                    ),
+                                    ui.TextField(
+                                      controller: _keyCtrl,
+                                      decoration: const ui.InputDecoration(
+                                        hintText:
+                                            '-----BEGIN OPENSSH PRIVATE KEY-----',
+                                      ),
+                                      minLines: 3,
+                                      maxLines: 5,
+                                    ),
+                                  ],
+                                ),
+                                _FieldGroup(
+                                  label: '私钥口令 Passphrase（无加密可留空）',
+                                  child: ui.SecretTextFormField(
+                                    controller: _passphraseCtrl,
+                                    textInputAction: TextInputAction.done,
+                                    onFieldSubmitted: (_) => _submit(),
+                                    decoration: const ui.InputDecoration(
+                                      hintText: '可选密钥解密口令',
                                     ),
                                   ),
                                 ),
-                                ui.Switch(
-                                  value: _remember,
-                                  onChanged: (v) =>
-                                      setState(() => _remember = v),
-                                ),
                               ],
-                            ),
-                          ),
-                          if (store.loginError != null &&
-                              store.loginError!.isNotEmpty)
-                            DashboardBlock(
-                              fill: cs.errorContainer,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
+                              DashboardBlock(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 10,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        '记住密码并自动登录',
+                                        style: ui.AppTextStyle.subheadline.of(
+                                          context,
+                                          emphasized: true,
+                                        ),
+                                      ),
+                                    ),
+                                    ui.Switch(
+                                      value: _remember,
+                                      onChanged: (v) =>
+                                          setState(() => _remember = v),
+                                    ),
+                                  ],
+                                ),
                               ),
-                              child: Text(
-                                store.loginError!,
-                                style: ui.AppTextStyle.footnote
-                                    .of(context)
-                                    .copyWith(color: cs.onErrorContainer),
+                              if (store.loginError != null &&
+                                  store.loginError!.isNotEmpty)
+                                Builder(
+                                  builder: (context) {
+                                    final errText = store.loginError!;
+                                    final hasHint =
+                                        ErrorCodeHint.resolve(errText) != null;
+                                    return DashboardBlock(
+                                      fill: cs.errorContainer,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 10,
+                                      ),
+                                      onPressed: hasHint
+                                          ? () => showErrorCodeDialog(
+                                              context,
+                                              message: errText,
+                                            )
+                                          : null,
+                                      child: Row(
+                                        spacing: 10,
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              errText,
+                                              style: ui.AppTextStyle.footnote
+                                                  .of(context)
+                                                  .copyWith(
+                                                    color: cs.onErrorContainer,
+                                                  ),
+                                            ),
+                                          ),
+                                          if (hasHint)
+                                            StatusPill(
+                                              label: '排查提示',
+                                              tone: StatusTone.error,
+                                              compact: true,
+                                              onPressed: () =>
+                                                  showErrorCodeDialog(
+                                                    context,
+                                                    message: errText,
+                                                  ),
+                                            ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                ),
+                              SizedBox(
+                                height: 48,
+                                child: ui.FilledButton(
+                                  onPressed: store.loggingIn ? null : _submit,
+                                  child: store.loggingIn
+                                      ? const Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          spacing: 10,
+                                          children: [
+                                            ui.ActivityIndicator(size: 18),
+                                            Text('连接中…'),
+                                          ],
+                                        )
+                                      : const Text('连接'),
+                                ),
                               ),
-                            ),
-                          SizedBox(
-                            height: 48,
-                            child: ui.FilledButton(
-                              onPressed: store.loggingIn ? null : _submit,
-                              child: store.loggingIn
-                                  ? const Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      spacing: 10,
-                                      children: [
-                                        ui.ActivityIndicator(size: 18),
-                                        Text('连接中…'),
-                                      ],
-                                    )
-                                  : const Text('连接'),
-                            ),
+                            ],
                           ),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final preset in const [
+                            '10.0.0.1',
+                            '192.168.1.1',
+                          ])
+                            ui.Chip(
+                              label: preset,
+                              selected: _hostCtrl.text.trim() == preset,
+                              onPressed: () {
+                                setState(() => _hostCtrl.text = preset);
+                              },
+                            ),
                         ],
                       ),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  Wrap(
-                    alignment: WrapAlignment.center,
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final preset in const [
-                        'http://10.0.0.1',
-                        'http://192.168.1.1',
-                      ])
-                        ui.Chip(
-                          label: preset.replaceFirst('http://', ''),
-                          selected: _hostCtrl.text.trim() == preset,
-                          onPressed: () {
-                            setState(() => _hostCtrl.text = preset);
-                          },
+                      const SizedBox(height: 16),
+                      Center(
+                        child: ui.TonalButton(
+                          label: '体验测试模式（模拟路由器）',
+                          glyph: AppIcons.flask,
+                          onPressed: store.loggingIn ? null : _enterDemo,
                         ),
+                      ),
                     ],
                   ),
-                  const SizedBox(height: 16),
-                  Center(
-                    child: ui.TonalButton(
-                      label: '体验测试模式（模拟路由器）',
-                      glyph: AppIcons.flask,
-                      onPressed: store.loggingIn ? null : _enterDemo,
-                    ),
-                  ),
-                ],
+                ),
               ),
             ),
           ),

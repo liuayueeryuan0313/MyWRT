@@ -195,6 +195,7 @@ class _WirelessPageState extends State<WirelessPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('无线网络'),
@@ -1035,6 +1036,7 @@ class _InterfacesPageState extends State<InterfacesPage> {
     final cs = context.colorScheme;
 
     return ui.PrismScaffold(
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('网络接口'),
@@ -1980,6 +1982,7 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
     if (widget.asPage) {
       return ui.PrismScaffold(
         backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+        topBackdrop: const TopThemeGradient(),
         bar: RouterScaffoldBar(
           showBack: true,
           title: const Text('UPnP 与 NAT'),
@@ -2291,6 +2294,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
     if (widget.asPage) {
       return ui.PrismScaffold(
         backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+        topBackdrop: const TopThemeGradient(),
         bar: RouterScaffoldBar(
           showBack: true,
           title: const Text('UPnP 后台设置'),
@@ -2516,6 +2520,7 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
     if (widget.asPage) {
       return ui.PrismScaffold(
         backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+        topBackdrop: const TopThemeGradient(),
         bar: RouterScaffoldBar(
           showBack: true,
           title: const Text('访问控制规则'),

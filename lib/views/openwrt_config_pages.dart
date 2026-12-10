@@ -421,6 +421,7 @@ class _FirewallPageState extends State<FirewallPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('防火墙'),
@@ -1187,6 +1188,7 @@ class _ScheduledRebootPageState extends State<ScheduledRebootPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('定时重启'),
@@ -1571,6 +1573,7 @@ class _SystemSettingsPageState extends State<SystemSettingsPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('系统'),
@@ -1962,6 +1965,7 @@ class _AdminPageState extends State<AdminPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('管理权'),
@@ -2441,6 +2445,7 @@ class _BackupFlashPageState extends State<BackupFlashPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('备份与更新'),

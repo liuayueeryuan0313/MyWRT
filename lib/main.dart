@@ -1,10 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:prism_ui/icons/icons.dart' as ui;
 import 'package:prism_ui/prism_ui.dart' as ui;
 
+import 'data/app_logger.dart';
 import 'data/format_utils.dart';
 import 'data/models.dart';
 import 'data/router_store.dart';
@@ -12,17 +15,34 @@ import 'ui/app_icons.dart';
 import 'ui/dashboard_chrome.dart';
 import 'ui/localizations.dart';
 import 'ui/perf_utils.dart';
+import 'ui/wifi_qr_sheet.dart';
 import 'views/apps_view.dart';
 import 'views/clients_view.dart';
 import 'views/config_view.dart';
 import 'views/dashboard_view.dart';
 import 'views/login_view.dart';
+import 'views/openclash/flclash_components.dart';
 import 'views/packages_view.dart';
 import 'views/router_manager_sheet.dart';
 import 'views/settings_view.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+  final prevFlutterError = FlutterError.onError;
+  FlutterError.onError = (details) {
+    AppLogger.instance.error(
+      'Flutter',
+      details.exceptionAsString(),
+      null,
+      details.stack,
+    );
+    prevFlutterError?.call(details);
+  };
+  PlatformDispatcher.instance.onError = (error, stack) {
+    AppLogger.instance.error('Zone', '未捕获异常', error, stack);
+    return false;
+  };
   runApp(const MaofanRouterApp());
 }
 
@@ -67,6 +87,12 @@ class _MaofanRouterAppState extends State<MaofanRouterApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      AppLogger.instance.info('Lifecycle', '应用进入后台，刷新日志持久化');
+      unawaited(AppLogger.instance.flush());
+    } else if (state == AppLifecycleState.resumed) {
+      AppLogger.instance.info('Lifecycle', '应用回到前台');
+    }
     if (!_store.loggedIn) return;
     if (state == AppLifecycleState.resumed) {
       unawaited(_store.refreshSnapshot());
@@ -78,6 +104,7 @@ class _MaofanRouterAppState extends State<MaofanRouterApp>
 
   @override
   void didHaveMemoryPressure() {
+    AppLogger.instance.warn('Lifecycle', '收到系统内存紧张通知，清理图片与列表缓存');
     _store.handleMemoryPressure();
     PaintingBinding.instance.imageCache.clear();
   }
@@ -165,6 +192,12 @@ class _RouterShellState extends State<RouterShell> {
   );
   final ValueNotifier<int> _tabNotifier = ValueNotifier(0);
   final ValueNotifier<int> _titleRevision = ValueNotifier(0);
+  final ValueNotifier<bool> _idleSearchVisible = ValueNotifier(false);
+  final TextEditingController _idleSearchCtrl = TextEditingController();
+  final ValueNotifier<bool> _clientsSearchVisible = ValueNotifier(false);
+  final TextEditingController _clientsSearchCtrl = TextEditingController();
+  final DockScrollCollapseController _dockCollapse =
+      DockScrollCollapseController();
   late MergedListenable _barListenable;
   String _lastRouterTitle = '';
   int _selected = 0;
@@ -198,6 +231,7 @@ class _RouterShellState extends State<RouterShell> {
     return MergedListenable([
       _tabNotifier,
       _titleRevision,
+      _clientsSearchVisible,
       store.dashboardLayoutRevision,
       store.clientsFilterRevision,
       store.appsRevision,
@@ -218,12 +252,34 @@ class _RouterShellState extends State<RouterShell> {
     widget.store.snapshotRevision.removeListener(_syncRouterTitleFromSnapshot);
     _barListenable.dispose();
     _titleRevision.dispose();
+    _idleSearchVisible.dispose();
+    _idleSearchCtrl.dispose();
+    _clientsSearchVisible.dispose();
+    _clientsSearchCtrl.dispose();
+    _dockCollapse.dispose();
     _pageController.dispose();
     for (final c in _scrolls) {
       c.dispose();
     }
     _tabNotifier.dispose();
     super.dispose();
+  }
+
+  void _closeClientsSearch() {
+    if (_clientsSearchVisible.value) {
+      _clientsSearchVisible.value = false;
+      _clientsSearchCtrl.clear();
+    }
+    dismissKeyboardFocus();
+  }
+
+  void _toggleClientsSearch() {
+    final next = !_clientsSearchVisible.value;
+    _clientsSearchVisible.value = next;
+    if (!next) {
+      _clientsSearchCtrl.clear();
+      dismissKeyboardFocus();
+    }
   }
 
   void _scrollToTop(int index) {
@@ -238,7 +294,8 @@ class _RouterShellState extends State<RouterShell> {
   }
 
   void _selectTab(int index) {
-    dismissKeyboardFocus();
+    _closeClientsSearch();
+    _dockCollapse.expand();
     if (index == _selected) {
       _scrollToTop(index);
       return;
@@ -269,7 +326,8 @@ class _RouterShellState extends State<RouterShell> {
   }
 
   void _onPageChanged(int index) {
-    dismissKeyboardFocus();
+    _closeClientsSearch();
+    _dockCollapse.expand();
     if (_animatingToPage) return;
     if (widget.store.dashboardEditing && index != 0) {
       widget.store.setDashboardEditing(false);
@@ -330,6 +388,11 @@ class _RouterShellState extends State<RouterShell> {
   void _openPackageManagerSheet() {
     dismissKeyboardFocus();
     showPackageManagerSheet(context, widget.store);
+  }
+
+  void _openWifiQrSheet() {
+    dismissKeyboardFocus();
+    showWifiQrSheet(context, widget.store);
   }
 
   Widget _buildHomeTitleWidget(BuildContext context) {
@@ -597,9 +660,22 @@ class _RouterShellState extends State<RouterShell> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
-      bar: RouterScaffoldBar(
+      topBackdrop: const TopThemeGradient(),
+      headerListenable: store.appRevision,
+      headerBuilder: (_) => store.maofanMissing
+          ? const MaofanMissingBanner(
+              installCommand: MaofanReleaseInfo.defaultInstallCmd,
+              directCommand: MaofanReleaseInfo.directInstallCmd,
+            )
+          : null,
+      bar: FlClashSearchScaffoldBar(
+        showBack: false,
         listenable: _barListenable,
         loading: store.busyNotifier,
+        searchOpen: _selected == 1 ? _clientsSearchVisible : _idleSearchVisible,
+        searchController: _selected == 1 ? _clientsSearchCtrl : _idleSearchCtrl,
+        searchHint: '搜索设备、IP、MAC…',
+        onCloseSearch: _closeClientsSearch,
         titleBuilder: (barCtx) => AnimatedSwitcher(
           duration: const Duration(milliseconds: 180),
           switchInCurve: Curves.easeOutCubic,
@@ -634,7 +710,6 @@ class _RouterShellState extends State<RouterShell> {
               ),
             ];
           }
-          // Exact FlClash Screenshot-2 fused glass pill: Refresh + App Settings
           return [
             BarRefreshIconButton(
               busy: store.busyNotifier,
@@ -647,12 +722,31 @@ class _RouterShellState extends State<RouterShell> {
             ),
           ];
         },
+        standaloneActions: switch (_selected) {
+          0 when !store.dashboardEditing => [
+            GlassCircleButton(
+              tooltip: 'Wi-Fi 二维码',
+              onPressed: _openWifiQrSheet,
+              icon: const ui.GlyphIcon(AppIcons.qrCode, size: 20),
+            ),
+          ],
+          1 => [
+            GlassCircleButton(
+              tooltip: '搜索终端',
+              onPressed: _toggleClientsSearch,
+              icon: const ui.GlyphIcon(ui.Glyphs.search, size: 20),
+            ),
+          ],
+          _ => const [],
+        },
         actions: _selected == 2
             ? [
-                GlassCircleButton(
-                  tooltip: '软件包管理',
-                  onPressed: _openPackageManagerSheet,
-                  icon: const ui.GlyphIcon(AppIcons.plus, size: 19),
+                ui.ElasticPress(
+                  child: ui.IconButton(
+                    tooltip: '软件包管理',
+                    onPressed: _openPackageManagerSheet,
+                    icon: const ui.GlyphIcon(AppIcons.plus, size: 19),
+                  ),
                 ),
               ]
             : const [],
@@ -679,8 +773,10 @@ class _RouterShellState extends State<RouterShell> {
       ),
       body: Stack(
         children: [
-          PageView(
-            controller: _pageController,
+          NotificationListener<ScrollNotification>(
+            onNotification: _dockCollapse.handleScrollNotification,
+            child: PageView(
+              controller: _pageController,
             physics: const PageScrollPhysics(
               parent: ClampingScrollPhysics(),
             ),
@@ -711,6 +807,8 @@ class _RouterShellState extends State<RouterShell> {
                       child: ClientsView(
                         store: store,
                         controller: _scrolls[1],
+                        searchVisible: _clientsSearchVisible,
+                        searchController: _clientsSearchCtrl,
                         pageController: _pageController,
                         activeTabListenable: _tabNotifier,
                         tabIndex: 1,
@@ -753,31 +851,36 @@ class _RouterShellState extends State<RouterShell> {
               ),
             ],
           ),
+          ),
           Positioned(
             bottom: 0,
             left: 0,
             right: 0,
-            child: ui.NavigationDock(
-              destinations: const [
-                ui.NavigationDockDestination(
-                  glyph: AppIcons.dashboard,
-                  label: '主页',
-                ),
-                ui.NavigationDockDestination(
-                  glyph: AppIcons.devices,
-                  label: '终端',
-                ),
-                ui.NavigationDockDestination(
-                  glyph: AppIcons.apps,
-                  label: '应用',
-                ),
-                ui.NavigationDockDestination(
-                  glyph: AppIcons.config,
-                  label: '配置',
-                ),
-              ],
-              selectedIndex: _selected,
-              onSelected: _selectTab,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _dockCollapse,
+              builder: (_, compact, _) => ui.NavigationDock(
+                compact: compact,
+                destinations: const [
+                  ui.NavigationDockDestination(
+                    glyph: AppIcons.dashboard,
+                    label: '主页',
+                  ),
+                  ui.NavigationDockDestination(
+                    glyph: AppIcons.devices,
+                    label: '终端',
+                  ),
+                  ui.NavigationDockDestination(
+                    glyph: AppIcons.apps,
+                    label: '应用',
+                  ),
+                  ui.NavigationDockDestination(
+                    glyph: AppIcons.config,
+                    label: '配置',
+                  ),
+                ],
+                selectedIndex: _selected,
+                onSelected: _selectTab,
+              ),
             ),
           ),
         ],

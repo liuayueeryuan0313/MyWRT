@@ -13,91 +13,144 @@ import '../ui/charts.dart';
 import '../ui/dashboard_chrome.dart';
 import '../ui/perf_utils.dart';
 import 'connections_view.dart';
+import 'openclash/flclash_components.dart';
 
 /// Secondary full-size Clients screen pushed from Home's "在线终端" Bento card,
 /// ensuring native back navigation always returns directly to Home.
-class ClientsPage extends StatelessWidget {
+class ClientsPage extends StatefulWidget {
   const ClientsPage({super.key, required this.store});
 
   final RouterStore store;
 
   @override
+  State<ClientsPage> createState() => _ClientsPageState();
+}
+
+class _ClientsPageState extends State<ClientsPage> {
+  final ValueNotifier<bool> _searchVisible = ValueNotifier(false);
+  final TextEditingController _searchCtrl = TextEditingController();
+  late final Listenable _barListenable = Listenable.merge([
+    widget.store.clientsFilterRevision,
+    _searchVisible,
+  ]);
+
+  @override
+  void dispose() {
+    _searchVisible.dispose();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  void _closeSearch() {
+    if (_searchVisible.value) {
+      _searchVisible.value = false;
+      _searchCtrl.clear();
+    }
+    dismissKeyboardFocus();
+  }
+
+  void _toggleSearch() {
+    final next = !_searchVisible.value;
+    _searchVisible.value = next;
+    if (!next) {
+      _searchCtrl.clear();
+      dismissKeyboardFocus();
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final store = widget.store;
     final cs = context.colorScheme;
-    return ListenableBuilder(
-      listenable: store.clientsFilterRevision,
-      builder: (context, _) => ui.PrismScaffold(
-        backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
-        bar: RouterScaffoldBar(
-          showBack: true,
-          title: const Text('在线终端'),
-          loading: store.busyNotifier,
-          pillActions: [
-            BarRefreshIconButton(
-              busy: store.busyNotifier,
-              onPressed: () =>
-                  unawaited(store.refreshSnapshot(showIndicator: true)),
-            ),
-          ],
-          menuItemsBuilder: () => [
-            ui.PopupMenuItem(
-              label: '排序方式',
-              glyph: ui.Glyphs.sort,
-              subItems: [
-                for (final mode in ClientSortMode.values)
-                  ui.PopupMenuItem(
-                    label: '按${mode.label}',
-                    checked: store.clientSortMode == mode,
-                    onPressed: () => store.setClientSort(mode),
-                  ),
-              ],
-            ),
-            ui.PopupMenuItem(
-              label: '按种类分组显示',
-              glyph: AppIcons.grid,
-              section: const ui.PopupMenuSection(),
-              checked: store.clientGroupByCategory,
-              onPressed: () => store.setClientGroupByCategory(
-                !store.clientGroupByCategory,
-              ),
-            ),
-            ui.PopupMenuItem(
-              label: '设备种类',
-              glyph: AppIcons.devices,
-              subItems: [
+    return ui.PrismScaffold(
+      backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
+      bar: FlClashSearchScaffoldBar(
+        showBack: true,
+        title: const Text('在线终端'),
+        searchOpen: _searchVisible,
+        searchController: _searchCtrl,
+        searchHint: '搜索设备、IP、MAC…',
+        onCloseSearch: _closeSearch,
+        listenable: _barListenable,
+        loading: store.busyNotifier,
+        standaloneActions: [
+          GlassCircleButton(
+            tooltip: '搜索终端',
+            onPressed: _toggleSearch,
+            icon: const ui.GlyphIcon(ui.Glyphs.search, size: 20),
+          ),
+        ],
+        pillActionsBuilder: (_) => [
+          BarRefreshIconButton(
+            busy: store.busyNotifier,
+            onPressed: () =>
+                unawaited(store.refreshSnapshot(showIndicator: true)),
+          ),
+        ],
+        menuBuilder: (_) => () => [
+          ui.PopupMenuItem(
+            label: '排序方式',
+            glyph: ui.Glyphs.sort,
+            subItems: [
+              for (final mode in ClientSortMode.values)
                 ui.PopupMenuItem(
-                  label: '全部种类',
-                  checked: store.clientCategoryFilter == 'all',
-                  onPressed: () => store.setClientCategoryFilter('all'),
+                  label: '按${mode.label}',
+                  checked: store.clientSortMode == mode,
+                  onPressed: () => store.setClientSort(mode),
                 ),
-                for (final c in FormatUtils.deviceIconChoices)
-                  if (c.$1 != 'auto')
-                    ui.PopupMenuItem(
-                      label: c.$2,
-                      checked: store.clientCategoryFilter == c.$1,
-                      onPressed: () => store.setClientCategoryFilter(c.$1),
-                    ),
-              ],
+            ],
+          ),
+          ui.PopupMenuItem(
+            label: '按种类分组显示',
+            glyph: AppIcons.grid,
+            section: const ui.PopupMenuSection(),
+            checked: store.clientGroupByCategory,
+            onPressed: () => store.setClientGroupByCategory(
+              !store.clientGroupByCategory,
             ),
-            ui.PopupMenuItem(
-              label: '接入方式',
-              glyph: AppIcons.wifi,
-              subItems: [
-                for (final a in const [
-                  ('all', '全部接入'),
-                  ('wifi', '无线 Wi-Fi'),
-                  ('wired', '有线 LAN'),
-                ])
+          ),
+          ui.PopupMenuItem(
+            label: '设备种类',
+            glyph: AppIcons.devices,
+            subItems: [
+              ui.PopupMenuItem(
+                label: '全部种类',
+                checked: store.clientCategoryFilter == 'all',
+                onPressed: () => store.setClientCategoryFilter('all'),
+              ),
+              for (final c in FormatUtils.deviceIconChoices)
+                if (c.$1 != 'auto')
                   ui.PopupMenuItem(
-                    label: a.$2,
-                    checked: store.clientAccessFilter == a.$1,
-                    onPressed: () => store.setClientAccessFilter(a.$1),
+                    label: c.$2,
+                    checked: store.clientCategoryFilter == c.$1,
+                    onPressed: () => store.setClientCategoryFilter(c.$1),
                   ),
-              ],
-            ),
-          ],
-        ),
-        body: ClientsView(store: store, bottomPadding: 34),
+            ],
+          ),
+          ui.PopupMenuItem(
+            label: '接入方式',
+            glyph: AppIcons.wifi,
+            subItems: [
+              for (final a in const [
+                ('all', '全部接入'),
+                ('wifi', '无线 Wi-Fi'),
+                ('wired', '有线 LAN'),
+              ])
+                ui.PopupMenuItem(
+                  label: a.$2,
+                  checked: store.clientAccessFilter == a.$1,
+                  onPressed: () => store.setClientAccessFilter(a.$1),
+                ),
+            ],
+          ),
+        ],
+      ),
+      body: ClientsView(
+        store: store,
+        bottomPadding: 34,
+        searchVisible: _searchVisible,
+        searchController: _searchCtrl,
       ),
     );
   }
@@ -109,6 +162,8 @@ class ClientsView extends StatefulWidget {
     required this.store,
     this.controller,
     this.bottomPadding = 114,
+    this.searchVisible,
+    this.searchController,
     this.pageController,
     this.activeTabListenable,
     this.tabIndex,
@@ -117,6 +172,8 @@ class ClientsView extends StatefulWidget {
   final RouterStore store;
   final ScrollController? controller;
   final double bottomPadding;
+  final ValueListenable<bool>? searchVisible;
+  final TextEditingController? searchController;
   final PageController? pageController;
   final ValueListenable<int>? activeTabListenable;
   final int? tabIndex;
@@ -156,15 +213,15 @@ final class _GroupedClientRowSlot extends _GroupedClientSlot {
 }
 
 class _ClientsViewState extends State<ClientsView> {
-  final FocusNode _searchFocus = FocusNode();
   bool _todayPeriod = false;
-  String _query = '';
   late TabVisibilityListenable _viewListenable;
 
   TabVisibilityListenable _createListenable() => TabVisibilityListenable(
     sources: [
       widget.store.snapshotRevision,
       widget.store.clientsFilterRevision,
+      ?widget.searchVisible,
+      ?widget.searchController,
     ],
     pageController: widget.pageController,
     activeTabListenable: widget.activeTabListenable,
@@ -181,6 +238,8 @@ class _ClientsViewState extends State<ClientsView> {
   void didUpdateWidget(covariant ClientsView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.store != widget.store ||
+        oldWidget.searchVisible != widget.searchVisible ||
+        oldWidget.searchController != widget.searchController ||
         oldWidget.pageController != widget.pageController ||
         oldWidget.activeTabListenable != widget.activeTabListenable ||
         oldWidget.tabIndex != widget.tabIndex) {
@@ -192,7 +251,6 @@ class _ClientsViewState extends State<ClientsView> {
   @override
   void dispose() {
     _viewListenable.dispose();
-    _searchFocus.dispose();
     super.dispose();
   }
 
@@ -279,7 +337,9 @@ class _ClientsViewState extends State<ClientsView> {
           );
         }
 
-        final q = _query.trim().toLowerCase();
+        final q = (widget.searchVisible?.value ?? false)
+            ? (widget.searchController?.text.trim().toLowerCase() ?? '')
+            : '';
         // Base list filtered by access + search query (used for category counts).
         final baseMatched = allItems.where((item) {
           final c = item.client;
@@ -364,29 +424,18 @@ class _ClientsViewState extends State<ClientsView> {
         final nowSec =
             snap?.time ?? (DateTime.now().millisecondsSinceEpoch ~/ 1000);
 
-        return Listener(
-          behavior: HitTestBehavior.translucent,
-          onPointerDown: (_) {
-            if (!_searchFocus.hasFocus) return;
-          },
-          child: CustomScrollView(
-            controller: widget.controller,
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            slivers: [
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 12),
-                sliver: SliverToBoxAdapter(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 10,
-                    children: [
-                      ui.SearchField(
-                        focusNode: _searchFocus,
-                        hintText: '搜索设备、IP、MAC',
-                        fill: ui.SurfaceLevel.card.colorOf(cs),
-                        onChanged: (v) => setState(() => _query = v),
-                      ),
-                      Row(
+        return CustomScrollView(
+          controller: widget.controller,
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 12),
+              sliver: SliverToBoxAdapter(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 10,
+                  children: [
+                    Row(
                         spacing: 8,
                         children: [
                           Expanded(
@@ -700,10 +749,9 @@ class _ClientsViewState extends State<ClientsView> {
                   ),
                 ),
             ],
-          ),
-        );
-      },
-    );
+          );
+        },
+      );
   }
 
   Widget _buildClientRowWithMenu(

@@ -12,6 +12,7 @@ import 'package:maofan_router/data/router_store.dart';
 import 'package:maofan_router/data/ubus_client.dart';
 import 'package:maofan_router/data/ubus_openclash_ext.dart';
 import 'package:maofan_router/ui/localizations.dart';
+import 'package:maofan_router/views/openclash/openclash_icon_library.dart';
 import 'package:maofan_router/views/openclash/openclash_workspace.dart';
 import 'package:prism_ui/prism_ui.dart' as ui;
 
@@ -792,7 +793,12 @@ void main() {
         }
 
         // Switch to Tab 1: Proxies (all groups start cleanly collapsed by default)
-        await tester.tap(find.text('代理'));
+        await tester.tap(
+          find.descendant(
+            of: find.byType(ui.NavigationDock),
+            matching: find.bySemanticsLabel('代理'),
+          ),
+        );
         await settleFrames();
         expect(find.text('PROXY'), findsAtLeastNWidgets(1));
         expect(find.text('JP-Hysteria2'), findsNothing);
@@ -1189,5 +1195,237 @@ void main() {
         );
       }
     });
+
+    test(
+      'Zashboard proxy group icon library parses gallery & reflect-list, matches bilingual groups, and persists',
+      () async {
+        const sampleOrz3Json = '''
+{
+  "name": "Orz-3 Mini Color",
+  "description": "Test Icon Pack",
+  "icons": [
+    {"name": "HK.png", "url": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/HK.png"},
+    {"name": "OpenAI.png", "url": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/OpenAI.png"},
+    {"name": "Netflix.png", "url": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/Netflix.png"},
+    {"name": "Proxy.png", "url": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/Proxy.png"},
+    {"name": "Direct.png", "url": "https://raw.githubusercontent.com/Orz-3/mini/master/Color/Direct.png"}
+  ]
+}
+''';
+        final prefs = PrefsStore.inMemory();
+        final store = RouterStore(prefs: prefs);
+        var fetchCalls = 0;
+        final ctrl = OpenClashController(
+          store: store,
+          iconUrlFetcher: (uri) async {
+            fetchCalls++;
+            if (uri.host == 'primary-down.example') {
+              throw const SocketException('unreachable');
+            }
+            return sampleOrz3Json;
+          },
+        );
+        addTearDown(ctrl.dispose);
+
+        ctrl.proxies = {
+          'GLOBAL': const MihomoProxyNode(
+            name: 'GLOBAL',
+            type: 'Selector',
+            all: ['🚀 节点选择', '🇭🇰 香港节点', '💬 OpenAI', '🎬 奈飞视频', '🎯 全球直连'],
+          ),
+          '🚀 节点选择': const MihomoProxyNode(
+            name: '🚀 节点选择',
+            type: 'Selector',
+            all: ['🇭🇰 香港节点'],
+          ),
+          '🇭🇰 香港节点': const MihomoProxyNode(
+            name: '🇭🇰 香港节点',
+            type: 'URLTest',
+            icon: 'https://config.example/hk.png',
+            all: ['HK-01'],
+          ),
+          '💬 OpenAI': const MihomoProxyNode(
+            name: '💬 OpenAI',
+            type: 'Selector',
+            all: ['HK-01'],
+          ),
+          '🎬 奈飞视频': const MihomoProxyNode(
+            name: '🎬 奈飞视频',
+            type: 'Selector',
+            all: ['HK-01'],
+          ),
+          '🎯 全球直连': const MihomoProxyNode(
+            name: '🎯 全球直连',
+            type: 'Selector',
+            all: ['DIRECT'],
+          ),
+        };
+
+        // Load with primary failure -> automatically retries fallback URL.
+        final res = await ctrl.loadIconLibraryFromUrl(
+          'https://primary-down.example/miniColor.json',
+          fallbackUrl: 'https://fallback.example/miniColor.json',
+          nameOverride: 'Orz-3 彩色',
+        );
+        expect(res.ok, isTrue);
+        expect(fetchCalls, 2);
+        expect(ctrl.iconLibraries.length, 1);
+        expect(ctrl.totalLoadedIcons, 5);
+
+        // GitHub raw URL rewritten to jsDelivr CDN when acceleration is on.
+        expect(
+          ctrl.resolveGroupIcon(ctrl.proxies['💬 OpenAI']!),
+          'https://testingcf.jsdelivr.net/gh/Orz-3/mini@master/Color/OpenAI.png',
+        );
+        expect(
+          ctrl.resolveGroupIcon(ctrl.proxies['🎬 奈飞视频']!),
+          'https://testingcf.jsdelivr.net/gh/Orz-3/mini@master/Color/Netflix.png',
+        );
+        expect(
+          ctrl.resolveGroupIcon(ctrl.proxies['🚀 节点选择']!),
+          'https://testingcf.jsdelivr.net/gh/Orz-3/mini@master/Color/Proxy.png',
+        );
+        expect(
+          ctrl.resolveGroupIcon(ctrl.proxies['🎯 全球直连']!),
+          'https://testingcf.jsdelivr.net/gh/Orz-3/mini@master/Color/Direct.png',
+        );
+
+        // Config native icon takes precedence by default.
+        expect(
+          ctrl.resolveGroupIcon(ctrl.proxies['🇭🇰 香港节点']!),
+          'https://config.example/hk.png',
+        );
+
+        // Switching preferIconLibraryOverConfig overrides config icon with library.
+        await ctrl.setPreferIconLibraryOverConfig(true);
+        expect(
+          ctrl.resolveGroupIcon(ctrl.proxies['🇭🇰 香港节点']!),
+          'https://testingcf.jsdelivr.net/gh/Orz-3/mini@master/Color/HK.png',
+        );
+
+        // Turning CDN acceleration off preserves original raw.githubusercontent.com URL.
+        await ctrl.setIconCdnAcceleration(false);
+        expect(
+          ctrl.resolveGroupIcon(ctrl.proxies['💬 OpenAI']!),
+          'https://raw.githubusercontent.com/Orz-3/mini/master/Color/OpenAI.png',
+        );
+
+        // Import Zashboard settings backup JSON (`config/icon-reflect-list`).
+        final zashboardBackup = jsonEncode({
+          'config/icon-reflect-list': jsonEncode([
+            {
+              'name': '💬 OpenAI',
+              'icon': 'https://custom.example/chatgpt-v2.png',
+              'uuid': 'z-rule-1',
+            },
+          ]),
+        });
+        final impRes = await ctrl.importIconJson(zashboardBackup);
+        expect(impRes.ok, isTrue);
+        expect(
+          ctrl.resolveGroupIcon(ctrl.proxies['💬 OpenAI']!),
+          'https://custom.example/chatgpt-v2.png',
+        );
+
+        // Export Zashboard JSON round-trip.
+        final exported = jsonDecode(ctrl.exportZashboardReflectListJson()) as List;
+        expect(exported.length, 1);
+        expect((exported.first as Map)['name'], '💬 OpenAI');
+
+        // Re-hydrate from persisted prefs in a brand-new controller.
+        final ctrl2 = OpenClashController(store: store);
+        addTearDown(ctrl2.dispose);
+        await ctrl2.init();
+        expect(ctrl2.iconLibraries.length, 1);
+        expect(ctrl2.iconReflectRules.length, 1);
+        expect(ctrl2.preferIconLibraryOverConfig, isTrue);
+        expect(ctrl2.iconCdnAcceleration, isFalse);
+      },
+    );
+
+    testWidgets(
+      'OpenClash Icon Library sheet & ProxyGroupIconAvatar render cleanly without overflow',
+      (WidgetTester tester) async {
+        // Valid 1x1 transparent PNG data URI (no real network needed in widget test).
+        const tinyPngDataUri =
+            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=';
+
+        final store = RouterStore(prefs: PrefsStore.inMemory());
+        final ctrl = OpenClashController(store: store);
+        addTearDown(ctrl.dispose);
+
+        ctrl.proxies = {
+          'GLOBAL': const MihomoProxyNode(
+            name: 'GLOBAL',
+            type: 'Selector',
+            all: ['🇭🇰 香港节点'],
+          ),
+          '🇭🇰 香港节点': const MihomoProxyNode(
+            name: '🇭🇰 香港节点',
+            type: 'URLTest',
+            all: ['HK-01'],
+          ),
+        };
+        await ctrl.importIconJson(
+          jsonEncode({
+            'name': 'Test Pack',
+            'icons': [
+              {'name': 'HK.png', 'url': tinyPngDataUri},
+            ],
+          }),
+        );
+
+        late BuildContext hostCtx;
+        final scheme = ui.ColorScheme.fromSeed(
+          seedColor: const Color(0xFF007AFF),
+          brightness: Brightness.light,
+        );
+        await tester.pumpWidget(
+          ui.PrismApp(
+            title: 'Icon Test',
+            theme: ui.ThemeData(colorScheme: scheme),
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: const [Locale('zh', 'CN')],
+            localizationsDelegates: const [
+              MaofanLocalizationsDelegate(),
+              GlobalWidgetsLocalizations.delegate,
+            ],
+            builder: (context, child) {
+              final size = MediaQuery.sizeOf(context);
+              return ui.ViewScope(
+                size: size,
+                isMobile: size.width < 700,
+                child: child!,
+              );
+            },
+            home: Builder(
+              builder: (context) {
+                hostCtx = context;
+                return ui.Surface(
+                  child: Center(
+                    child: ProxyGroupIconAvatar(
+                      url: ctrl.resolveGroupIcon(ctrl.proxies['🇭🇰 香港节点']!),
+                      size: 28,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(Image), findsOneWidget);
+
+        // Open the Icon Library management sheet and verify core UI controls.
+        showOpenClashIconLibrarySheet(hostCtx, ctrl);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+
+        expect(find.text('节点组图标库'), findsOneWidget);
+        expect(find.text('在节点组显示图标'), findsOneWidget);
+        expect(find.text('Orz-3 彩色'), findsOneWidget);
+        expect(find.text('Test Pack'), findsOneWidget);
+      },
+    );
   });
 }

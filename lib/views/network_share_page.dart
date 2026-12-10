@@ -155,6 +155,7 @@ class _NetworkSharePageState extends State<NetworkSharePage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('网络共享'),

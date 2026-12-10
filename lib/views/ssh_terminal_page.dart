@@ -10,7 +10,6 @@ import 'package:prism_ui/prism_ui.dart' as ui;
 import 'package:xterm/core.dart';
 
 import '../data/demo_router_backend.dart';
-import '../data/models.dart';
 import '../data/router_store.dart';
 import '../data/ssh_service.dart';
 import '../ui/app_icons.dart';
@@ -134,18 +133,6 @@ class _SshTerminalPageState extends State<SshTerminalPage>
     }
   }
 
-  RouterProfile _effectiveProfile() {
-    final active = widget.store.activeProfile;
-    if (active != null && active.cleanHost.isNotEmpty) return active;
-    return RouterProfile(
-      id: 'ad_hoc',
-      name: widget.store.activeRouterDisplayName,
-      host: widget.store.host,
-      username: widget.store.username,
-      password: widget.store.savedPassword,
-    );
-  }
-
   Future<void> _disconnect({bool silent = false}) async {
     await _stdoutSub?.cancel();
     await _stderrSub?.cancel();
@@ -173,7 +160,7 @@ class _SshTerminalPageState extends State<SshTerminalPage>
     try {
       await _disconnect(silent: true);
       if (!mounted || gen != _connectGen) return;
-      final profile = _effectiveProfile();
+      final profile = widget.store.sshProfile;
       final demo = widget.store.activeDemoBackend;
       if (demo != null) {
         _demoMode = true;
@@ -482,7 +469,7 @@ class _SshTerminalPageState extends State<SshTerminalPage>
   @override
   Widget build(BuildContext context) {
     final cs = context.colorScheme;
-    final profile = _effectiveProfile();
+    final profile = widget.store.sshProfile;
 
     final statusColor = switch (_connState) {
       _SshConnState.connecting => cs.warning,
@@ -499,6 +486,7 @@ class _SshTerminalPageState extends State<SshTerminalPage>
       backgroundColor: const Color(0xFF0E1015),
       bar: RouterScaffoldBar(
         showBack: true,
+        backgroundColor: const Color(0xFF0E1015),
         title: Row(
           mainAxisSize: MainAxisSize.min,
           spacing: 8,

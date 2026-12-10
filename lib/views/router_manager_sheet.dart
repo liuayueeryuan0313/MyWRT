@@ -613,6 +613,9 @@ class _RouterProfileEditorPageState extends State<_RouterProfileEditorPage> {
       _testing = false;
       _testResult = res;
     });
+    if (!res.ubusOk) {
+      maybeShowErrorCodeDialog(context, message: res.ubusMessage);
+    }
   }
 
   Future<void> _save({required bool switchNow}) async {
@@ -910,9 +913,11 @@ class _RouterProfileEditorPageState extends State<_RouterProfileEditorPage> {
             if (_sshAuthMode == SshAuthMode.privateKey) ...[
               const SizedBox(height: 12),
               Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                spacing: 8,
                 children: [
-                  const SheetFieldLabel('SSH 私钥内容 (OpenSSH / PEM)'),
+                  const Expanded(
+                    child: SheetFieldLabel('SSH 私钥内容 (OpenSSH / PEM)'),
+                  ),
                   ui.TonalChip(
                     label: '从文件导入',
                     color: cs.primaryContainer,
@@ -1031,6 +1036,17 @@ class _RouterProfileEditorPageState extends State<_RouterProfileEditorPage> {
                         style: ui.AppTextStyle.caption1.of(context),
                       ),
                     ),
+                    if (!_testResult!.ubusOk &&
+                        ErrorCodeHint.resolve(_testResult!.ubusMessage) != null)
+                      StatusPill(
+                        label: '排查提示',
+                        tone: StatusTone.error,
+                        compact: true,
+                        onPressed: () => showErrorCodeDialog(
+                          context,
+                          message: _testResult!.ubusMessage,
+                        ),
+                      ),
                   ],
                 ),
                 if (_testResult!.hasSshResult)

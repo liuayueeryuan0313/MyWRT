@@ -938,11 +938,97 @@ abstract final class AppIcons {
     ], role: GlyphRole.line),
   ]);
 
+  /// Crisp 24x24 QR code glyph (3 corner finder squares + bottom-right data dots).
+  static const qrCode = Glyph([
+    GlyphBox(3.4, 3.4, 10.0, 10.0, 1.8, role: GlyphRole.line),
+    GlyphBox(5.8, 5.8, 7.6, 7.6, 0.5),
+    GlyphBox(14.0, 3.4, 20.6, 10.0, 1.8, role: GlyphRole.line),
+    GlyphBox(16.4, 5.8, 18.2, 7.6, 0.5),
+    GlyphBox(3.4, 14.0, 10.0, 20.6, 1.8, role: GlyphRole.line),
+    GlyphBox(5.8, 16.4, 7.6, 18.2, 0.5),
+    GlyphBox(14.0, 14.0, 16.6, 16.6, 0.6),
+    GlyphBox(18.0, 14.0, 20.6, 16.6, 0.6),
+    GlyphBox(14.0, 18.0, 16.6, 20.6, 0.6),
+    GlyphBox(18.0, 18.0, 20.6, 20.6, 0.6),
+  ]);
+
+  /// Warning triangle with exclamation mark.
+  static const warning = Glyph([
+    GlyphPath(
+      'M10.4 4.2 L2.9 17.6 A1.8 1.8 0 0 0 4.5 20.3 H19.5 A1.8 1.8 0 0 0 21.1 17.6 L13.6 4.2 A1.8 1.8 0 0 0 10.4 4.2 Z',
+      role: GlyphRole.line,
+    ),
+    GlyphPolyline([
+      GlyphVertex(12.0, 9.2),
+      GlyphVertex(12.0, 13.8),
+    ], role: GlyphRole.line),
+    GlyphCircle(12.0, 16.8, 1.0, solid: true),
+  ]);
+
   static Glyph forRouterLogo(String key) {
     for (final item in routerLogoChoices) {
       if (item.key == key) return item.glyph;
     }
     return router;
+  }
+}
+
+/// Official MyWRT / OpenWrt app logo adapting automatically to light & dark themes.
+class MyWrtBrandIcon extends StatelessWidget {
+  const MyWrtBrandIcon({
+    super.key,
+    this.size = 76,
+    this.radius = 22,
+    this.showShadow = true,
+  });
+
+  final double size;
+  final double radius;
+  final bool showShadow;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    final dark = cs.brightness == Brightness.dark;
+    final asset = dark
+        ? 'assets/images/mywrt_icon_dark.png'
+        : 'assets/images/mywrt_icon_light.png';
+    final image = ClipRSuperellipse(
+      borderRadius: ui.AppRadius.all(radius),
+      child: Image.asset(
+        asset,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (_, _, _) => Container(
+          width: size,
+          height: size,
+          color: cs.primaryContainer,
+          alignment: Alignment.center,
+          child: GlyphIcon(
+            AppIcons.router,
+            size: size * 0.48,
+            color: cs.onPrimaryContainer,
+          ),
+        ),
+      ),
+    );
+    if (!showShadow || dark) return image;
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        shape: ui.AppShape.all(radius),
+        shadows: const [
+          BoxShadow(
+            color: Color(0x16000000),
+            offset: Offset(0, 6),
+            blurRadius: 18,
+            spreadRadius: -3,
+          ),
+        ],
+      ),
+      child: image,
+    );
   }
 }
 
@@ -972,6 +1058,39 @@ class OpenClashBrandIcon extends StatelessWidget {
           height: size,
           child: const Center(
             child: GlyphIcon(AppIcons.openclash, size: 22),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Official PassWall brand logo widget backed by `assets/images/passwall_logo.png`.
+class PassWallBrandIcon extends StatelessWidget {
+  const PassWallBrandIcon({
+    super.key,
+    this.size = 28,
+    this.radius = 8,
+  });
+
+  final double size;
+  final double radius;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRSuperellipse(
+      borderRadius: BorderRadius.circular(radius),
+      child: Image.asset(
+        'assets/images/passwall_logo.png',
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        filterQuality: FilterQuality.medium,
+        errorBuilder: (_, _, _) => SizedBox(
+          width: size,
+          height: size,
+          child: const Center(
+            child: GlyphIcon(AppIcons.globe, size: 22),
           ),
         ),
       ),

@@ -57,6 +57,7 @@ class PackagesPage extends StatelessWidget {
     final cs = context.colorScheme;
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('软件包'),
@@ -822,6 +823,7 @@ class _FeedsConfigViewState extends State<_FeedsConfigView> {
     }
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         title: const Text('配置软件源'),
         showBack: true,

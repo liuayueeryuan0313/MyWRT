@@ -6,13 +6,18 @@ import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as ui;
 
+import 'app_logger.dart';
 import 'demo_router_backend.dart';
 import 'format_utils.dart';
 import 'models.dart';
+import 'passwall_models.dart';
 import 'prefs_store.dart';
 import 'ssh_service.dart';
 import 'ubus_client.dart';
 import 'ubus_openwrt_ext.dart';
+import 'ubus_passwall_ext.dart';
+
+export 'passwall_models.dart';
 
 typedef ActionResult = ({bool ok, String message});
 
@@ -28,13 +33,46 @@ const themeSeedPresets = <(String name, int argb)>[
 ];
 
 typedef ProxyIpFetcher = Future<ProxyOutboundIpInfo?> Function();
+typedef AppReleaseFetcher = Future<AppReleaseInfo?> Function();
+
+/// Latest MyWRT Android release metadata fetched from GitHub Releases.
+class AppReleaseInfo {
+  const AppReleaseInfo({
+    required this.version,
+    required this.tagName,
+    this.name = '',
+    this.notes = const [],
+    this.htmlUrl = RouterStore.appReleasesUrl,
+    this.apkDownloadUrl,
+    this.publishedDate = '',
+  });
+
+  final String version;
+  final String tagName;
+  final String name;
+  final List<String> notes;
+  final String htmlUrl;
+  final String? apkDownloadUrl;
+  final String publishedDate;
+}
 
 class RouterStore extends ChangeNotifier {
+  static const String appProjectUrl =
+      'https://github.com/liuayueeryuan0313/MyWRT';
+  static const String appReleasesUrl =
+      'https://github.com/liuayueeryuan0313/MyWRT/releases';
+  static const String appIssuesUrl =
+      'https://github.com/liuayueeryuan0313/MyWRT/issues';
+  static const String appDeveloperUrl = 'https://github.com/liuayueeryuan0313';
+  static const String appLatestReleaseApiUrl =
+      'https://api.github.com/repos/liuayueeryuan0313/MyWRT/releases/latest';
+
   RouterStore({
     UbusClient? client,
     PrefsStore? prefs,
     SshService? sshService,
     this.proxyIpFetcher,
+    this.appReleaseFetcher,
   }) : _postOverride = client?.postOverride,
        _client = client ?? UbusClient(),
        prefs = prefs ?? PrefsStore(),
@@ -50,6 +88,7 @@ class RouterStore extends ChangeNotifier {
   final PrefsStore prefs;
   final SshService sshService;
   final ProxyIpFetcher? proxyIpFetcher;
+  final AppReleaseFetcher? appReleaseFetcher;
   final Map<String, DemoRouterBackend> _demoBackends = {};
 
   DemoRouterBackend demoBackendFor(RouterProfile profile) {
@@ -96,8 +135,23 @@ class RouterStore extends ChangeNotifier {
   // Saved router profiles & version info
   List<RouterProfile> routerProfiles = const [];
   String activeProfileId = '';
+  String appVersionName = PrefsStore.fallbackVersionName;
+  int appBuildNumber = PrefsStore.fallbackBuildNumber;
   String appVersionLabel =
       'v${PrefsStore.fallbackVersionName} (${PrefsStore.fallbackBuildNumber})';
+
+  // MyWRT App Update state
+  bool autoCheckAppUpdate = true;
+  bool checkingAppUpdate = false;
+  AppReleaseInfo? latestAppRelease;
+  String? appUpdateCheckError;
+  DateTime? lastAppUpdateCheckedAt;
+  bool _appAutoUpdateCheckedThisRun = false;
+
+  bool get hasAppUpdate =>
+      latestAppRelease != null &&
+      latestAppRelease!.version.isNotEmpty &&
+      compareSemver(latestAppRelease!.version, appVersionName) > 0;
 
   // Dashboard card layout (FlClash-style add / delete / drag-reorder)
   List<DashboardCardId> dashboardCards = List<DashboardCardId>.of(
@@ -176,8 +230,9 @@ class RouterStore extends ChangeNotifier {
   bool loadingSystem = false;
   String? systemError;
 
-  // Apps (OpenClash & Network Share) + Proxy Outbound IP
+  // Apps (OpenClash, PassWall & Network Share) + Proxy Outbound IP
   OpenClashSummary openClash = const OpenClashSummary();
+  PassWallSummary passWall = const PassWallSummary();
   NetworkShareState networkShare = const NetworkShareState();
   ProxyOutboundIpInfo? proxyOutboundIp;
   bool loadingApps = false;
@@ -200,6 +255,7 @@ class RouterStore extends ChangeNotifier {
 
   // MaoFan 1.2.0 online update & notices state
   String maofanInstalledVersion = '';
+  bool maofanMissing = false;
   MaofanReleaseInfo? maofanLatestRelease;
   bool checkingMaofanUpdate = false;
   String? maofanUpdateCheckError;
@@ -390,6 +446,18 @@ class RouterStore extends ChangeNotifier {
     return routerProfiles.first;
   }
 
+  RouterProfile get sshProfile {
+    final profile = activeProfile;
+    if (profile != null && profile.cleanHost.isNotEmpty) return profile;
+    return RouterProfile(
+      id: 'ad_hoc',
+      name: activeRouterDisplayName,
+      host: host,
+      username: username,
+      password: savedPassword,
+    );
+  }
+
   String get activeRouterDisplayName {
     final p = activeProfile;
     if (p != null && p.name.trim().isNotEmpty) {
@@ -474,7 +542,11 @@ class RouterStore extends ChangeNotifier {
   Future<void> init() async {
     await prefs.init();
     final pkgInfo = await prefs.getPackageInfo();
+    appVersionName = pkgInfo.versionName;
+    appBuildNumber = pkgInfo.versionCode;
     appVersionLabel = 'v${pkgInfo.versionName} (${pkgInfo.versionCode})';
+    autoCheckAppUpdate = prefs.getBool('autoCheckAppUpdate', fallback: true);
+    await AppLogger.instance.init(prefs, appVersion: appVersionLabel);
 
     host = prefs.getString('host', fallback: 'http://10.0.0.1');
     username = prefs.getString('username', fallback: 'root');
@@ -507,6 +579,13 @@ class RouterStore extends ChangeNotifier {
       if (parsed.isNotEmpty) {
         dashboardCards = parsed;
       }
+    }
+
+    if (autoCheckAppUpdate &&
+        !_appAutoUpdateCheckedThisRun &&
+        (appReleaseFetcher != null || prefs.isNativeAvailable)) {
+      _appAutoUpdateCheckedThisRun = true;
+      unawaited(checkAppUpdate(silent: true));
     }
 
     final initialProfile = activeProfile;
@@ -597,6 +676,9 @@ class RouterStore extends ChangeNotifier {
           if (m['openClash'] is Map) {
             openClash = OpenClashSummary.fromJson(asMap(m['openClash']));
           }
+          if (m['passWall'] is Map) {
+            passWall = PassWallSummary.fromJson(asMap(m['passWall']));
+          }
           if (m['networkShare'] is Map) {
             networkShare = NetworkShareState.fromJson(asMap(m['networkShare']));
           }
@@ -639,6 +721,7 @@ class RouterStore extends ChangeNotifier {
         _appsCacheKey(profileId),
         jsonEncode({
           'openClash': openClash.toJson(),
+          'passWall': passWall.toJson(),
           'networkShare': networkShare.toJson(),
           if (proxyOutboundIp != null)
             'proxyOutboundIp': proxyOutboundIp!.toJson(),
@@ -813,6 +896,10 @@ class RouterStore extends ChangeNotifier {
     required String user,
     required String password,
     required bool remember,
+    int? sshPort,
+    SshAuthMode? sshAuthMode,
+    String? sshPrivateKey,
+    String? sshPassphrase,
     bool silent = false,
     String? profileId,
     bool preserveShellOnTransientError = false,
@@ -847,21 +934,27 @@ class RouterStore extends ChangeNotifier {
         username: cleanUser,
         password: password,
       );
-      // Single merged RPC on the isolated candidate client: verifies MaoFan
-      // plugin presence AND loads the full initial snapshot + history in ONE
-      // round-trip before exposing the session to any other store/UI RPC.
+      // Try MaoFan snapshot first; if the router does not have MaoFan installed,
+      // connect cleanly via standard OpenWrt uBus fallback and display the
+      // persistent red MaoFan install prompt banner at the top of the UI.
       late final ({SnapshotResponse snapshot, Map<String, dynamic> raw}) initSnap;
+      var detectedMaofanMissing = false;
       try {
         initSnap = await candidate.fetchSnapshotWithRaw(includeHistory: true);
       } on UbusException catch (e) {
-        await candidate.logout();
-        if (e.code == 4 ||
-            e.code == 3 ||
+        if (UbusClient.isMissingObjectCode(e.code) ||
             e.message.contains('未找到接口对象 maofan') ||
             e.message.contains('MaoFan')) {
-          throw const UbusException(UbusClient.maofanRequiredMessage, code: 4);
+          detectedMaofanMissing = true;
+          AppLogger.instance.warn(
+            'RouterStore',
+            '未检测到 MaoFan 插件 (${e.code ?? 4})，进入 OpenWrt 基础模式并常驻安装提示',
+          );
+          initSnap = await candidate.fetchOpenWrtFallbackSnapshot();
+        } else {
+          await candidate.logout();
+          rethrow;
         }
-        rethrow;
       }
 
       if (_disposed) {
@@ -886,6 +979,10 @@ class RouterStore extends ChangeNotifier {
         cleanUser: cleanUser,
         password: password,
         remember: remember,
+        sshPort: sshPort,
+        sshAuthMode: sshAuthMode,
+        sshPrivateKey: sshPrivateKey,
+        sshPassphrase: sshPassphrase,
         preferredId: profileId,
         pinnedTlsSha256: capturedTlsPin,
       );
@@ -908,6 +1005,7 @@ class RouterStore extends ChangeNotifier {
       loggedIn = true;
       loggingIn = false;
       autoConnecting = false;
+      maofanMissing = detectedMaofanMissing;
       lastError = null;
       _historyBootstrapped = false;
       rxSeries.clear();
@@ -915,13 +1013,15 @@ class RouterStore extends ChangeNotifier {
       historyRevision++;
       _ingestSnapshot(initSnap.snapshot);
       lastUpdated = DateTime.now();
-      unawaited(
-        _persistSnapshotCache(
-          initSnap.raw,
-          profileId: activeProfileId,
-          force: true,
-        ),
-      );
+      if (!detectedMaofanMissing) {
+        unawaited(
+          _persistSnapshotCache(
+            initSnap.raw,
+            profileId: activeProfileId,
+            force: true,
+          ),
+        );
+      }
 
       _bumpProfiles();
       _bumpApp();
@@ -930,17 +1030,30 @@ class RouterStore extends ChangeNotifier {
 
       startPolling();
       // Silently pre-warm Apps status & Proxy Outbound IP in background so
-      // Apps tab & Home's OpenClash card are always fresh without waiting!
+      // Apps tab & Home's OpenClash/PassWall cards are always fresh!
       unawaited(refreshApps());
-      return (ok: true, message: '已连接路由器');
+      AppLogger.instance.info(
+        'RouterStore',
+        '路由器连接成功：$normalizedHost (user=$cleanUser, maofan=${!detectedMaofanMissing})',
+      );
+      return (
+        ok: true,
+        message: detectedMaofanMissing
+            ? '已连接路由器（未检测到 MaoFan 插件）'
+            : '已连接路由器',
+      );
     } on UbusException catch (e) {
+      AppLogger.instance.error(
+        'RouterStore',
+        '登录失败 ($normalizedHost, code=${e.code})',
+        e,
+      );
       candidate.dispose();
       loggingIn = false;
       autoConnecting = false;
       final isHardRejection =
           e.authError ||
-          e.code == 4 ||
-          e.code == 3 ||
+          UbusClient.isMissingObjectCode(e.code) ||
           e.message.contains('MaoFan') ||
           e.message.contains('证书指纹');
       if (preserveShellOnTransientError && !isHardRejection) {
@@ -992,6 +1105,10 @@ class RouterStore extends ChangeNotifier {
     required String cleanUser,
     required String password,
     required bool remember,
+    int? sshPort,
+    SshAuthMode? sshAuthMode,
+    String? sshPrivateKey,
+    String? sshPassphrase,
     String? preferredId,
     String pinnedTlsSha256 = '',
   }) {
@@ -1019,8 +1136,12 @@ class RouterStore extends ChangeNotifier {
         host: cleanHost,
         port: port,
         useHttps: useHttps,
+        sshPort: sshPort ?? existing.sshPort,
         username: cleanUser,
         password: remember ? password : '',
+        sshAuthMode: sshAuthMode ?? existing.sshAuthMode,
+        sshPrivateKey: sshPrivateKey ?? existing.sshPrivateKey,
+        sshPassphrase: sshPassphrase ?? existing.sshPassphrase,
         tlsCertSha256: pinnedTlsSha256.isNotEmpty
             ? pinnedTlsSha256
             : existing.tlsCertSha256,
@@ -1037,8 +1158,12 @@ class RouterStore extends ChangeNotifier {
         host: cleanHost,
         port: port,
         useHttps: useHttps,
+        sshPort: (sshPort ?? 22).clamp(1, 65535),
         username: cleanUser,
         password: remember ? password : '',
+        sshAuthMode: sshAuthMode ?? SshAuthMode.password,
+        sshPrivateKey: sshPrivateKey ?? '',
+        sshPassphrase: sshPassphrase ?? '',
         logoKey: 'router',
         colorArgb: seedArgb,
         tlsCertSha256: pinnedTlsSha256,
@@ -1247,6 +1372,7 @@ class RouterStore extends ChangeNotifier {
         baseUrl: saved.normalizedBaseUrl,
         username: saved.username,
         password: saved.password,
+        requireMaoFan: false,
         demoBackend: saved.isDemo ? demoBackendFor(saved) : null,
         pinnedTlsSha256: saved.tlsCertSha256,
         onPinTlsFingerprint: (fp) => pinProfileTlsFingerprint(saved.id, fp),
@@ -1301,6 +1427,7 @@ class RouterStore extends ChangeNotifier {
       packageMounts = const [];
       realtimeStats = const RealtimeStatsSnapshot();
       maofanInstalledVersion = '';
+      maofanMissing = false;
       maofanLatestRelease = null;
       maofanUpdateCheckError = null;
       maofanUpdateBannerDismissed = false;
@@ -1387,6 +1514,7 @@ class RouterStore extends ChangeNotifier {
     packageMounts = const [];
     realtimeStats = const RealtimeStatsSnapshot();
     maofanInstalledVersion = '';
+    maofanMissing = false;
     maofanLatestRelease = null;
     maofanUpdateCheckError = null;
     maofanUpdateBannerDismissed = false;
@@ -1472,6 +1600,10 @@ class RouterStore extends ChangeNotifier {
         includeHistory: includeHistory,
       );
       if (_disposed || gen != _sessionGen) return;
+      if (maofanMissing) {
+        maofanMissing = false;
+        _bumpApp();
+      }
       _ingestSnapshot(res.snapshot);
       if (res.snapshot.update.version.isNotEmpty) {
         maofanInstalledVersion = res.snapshot.update.version;
@@ -1488,13 +1620,22 @@ class RouterStore extends ChangeNotifier {
       unawaited(_persistSnapshotCache(res.raw, profileId: profId));
     } on UbusException catch (e) {
       if (_disposed || gen != _sessionGen) return;
-      if ((e.code == 4 || e.code == 3) &&
+      if (UbusClient.isMissingObjectCode(e.code) &&
           (e.message.contains('maofan') || e.message.contains('MaoFan'))) {
-        stopPolling();
-        loggedIn = false;
-        loginError = UbusClient.maofanRequiredMessage;
-        unawaited(_clearProfileCache(profId));
-        _bumpApp();
+        final wasMissing = maofanMissing;
+        maofanMissing = true;
+        try {
+          final fallback = await activeClient.fetchOpenWrtFallbackSnapshot();
+          if (_disposed || gen != _sessionGen) return;
+          _ingestSnapshot(fallback.snapshot);
+          lastError = null;
+          lastUpdated = DateTime.now();
+        } catch (_) {
+          // Keep current fallback snapshot if any; banner remains visible.
+        }
+        if (!wasMissing) {
+          _bumpApp();
+        }
       } else {
         lastError = e.toString();
       }
@@ -1708,11 +1849,13 @@ class RouterStore extends ChangeNotifier {
       connections = res;
     } on UbusException catch (e) {
       if (_disposed || gen != _sessionGen) return;
-      if ((e.code == 4 || e.code == 3) &&
+      if (UbusClient.isMissingObjectCode(e.code) &&
           (e.message.contains('maofan') || e.message.contains('MaoFan'))) {
         stopPolling();
         loggedIn = false;
-        loginError = UbusClient.maofanRequiredMessage;
+        loginError = e.message.contains('MaoFan')
+            ? e.message
+            : '${UbusClient.maofanRequiredMessage} (${e.code ?? 4})';
         _bumpApp();
       } else {
         lastError = e.toString();
@@ -1854,11 +1997,13 @@ class RouterStore extends ChangeNotifier {
           previous: openClash,
           forceVersionProbe: forceVersionProbe,
         ),
+        activeClient.fetchPassWallSummary(svcs, previous: passWall),
         activeClient.fetchNetworkShareState(svcs),
       ]);
       if (_disposed || gen != _sessionGen) return;
       openClash = res[0] as OpenClashSummary;
-      networkShare = res[1] as NetworkShareState;
+      passWall = res[1] as PassWallSummary;
+      networkShare = res[2] as NetworkShareState;
       appsEverLoaded = true;
       unawaited(_persistAppsCache(profileId: profId));
       if (openClash.running &&
@@ -2086,9 +2231,35 @@ class RouterStore extends ChangeNotifier {
         'restart' => '重启',
         _ => action,
       };
+      AppLogger.instance.info('OpenClash', '服务操作成功：$action');
       return (ok: true, message: 'OpenClash 已$label');
     } catch (e) {
+      AppLogger.instance.error('OpenClash', '服务操作失败：$action', e);
       return (ok: false, message: 'OpenClash 操作失败：$e');
+    }
+  }
+
+  Future<ActionResult> controlPassWall(String action) async {
+    final gen = _sessionGen;
+    final backend = passWall.backend.isEmpty ? 'passwall' : passWall.backend;
+    final labelName = passWall.displayName;
+    try {
+      await _client.controlPassWallService(backend: backend, action: action);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (!_disposed && gen == _sessionGen) {
+        await refreshApps();
+      }
+      final label = switch (action) {
+        'start' => '启动',
+        'stop' => '停止',
+        'restart' => '重启',
+        _ => action,
+      };
+      AppLogger.instance.info('PassWall', '$labelName 服务操作成功：$action');
+      return (ok: true, message: '$labelName 已$label');
+    } catch (e) {
+      AppLogger.instance.error('PassWall', '$labelName 服务操作失败：$action', e);
+      return (ok: false, message: '$labelName 操作失败：$e');
     }
   }
 
@@ -2451,10 +2622,11 @@ class RouterStore extends ChangeNotifier {
     dashboardCards = [...dashboardCards, id];
     dashboardLayoutRevision.value++;
     await _saveDashboardCards();
-    if (id == DashboardCardId.openclash && loggedIn) {
+    if ((id == DashboardCardId.openclash || id == DashboardCardId.passwall) &&
+        loggedIn) {
       if (!appsEverLoaded) {
         unawaited(refreshApps());
-      } else if (openClash.running) {
+      } else if (id == DashboardCardId.openclash && openClash.running) {
         unawaited(refreshProxyOutboundIp());
       }
     }
@@ -2719,6 +2891,148 @@ class RouterStore extends ChangeNotifier {
         checkingMaofanUpdate = false;
         _bumpSnapshot();
       }
+    }
+  }
+
+  // ==================== MyWRT App Update Check ====================
+
+  Future<void> setAutoCheckAppUpdate(bool value) async {
+    autoCheckAppUpdate = value;
+    await prefs.setBool('autoCheckAppUpdate', value);
+    _bumpApp();
+  }
+
+  Future<({
+    bool ok,
+    bool hasUpdate,
+    AppReleaseInfo? release,
+    String message,
+  })> checkAppUpdate({bool silent = false}) async {
+    if (_disposed) {
+      return (
+        ok: false,
+        hasUpdate: false,
+        release: latestAppRelease,
+        message: '应用已退出',
+      );
+    }
+    if (checkingAppUpdate) {
+      return (
+        ok: false,
+        hasUpdate: hasAppUpdate,
+        release: latestAppRelease,
+        message: '正在检查更新，请稍候',
+      );
+    }
+    checkingAppUpdate = true;
+    if (!silent) appUpdateCheckError = null;
+    _bumpApp();
+    try {
+      final release = appReleaseFetcher != null
+          ? await appReleaseFetcher!()
+          : await _fetchLatestAppRelease();
+      if (_disposed) {
+        return (
+          ok: false,
+          hasUpdate: false,
+          release: null,
+          message: '应用已退出',
+        );
+      }
+      if (release == null || release.version.isEmpty) {
+        const msg = '无法获取最新版本信息，请检查网络连通性';
+        if (!silent) appUpdateCheckError = msg;
+        return (
+          ok: false,
+          hasUpdate: false,
+          release: latestAppRelease,
+          message: msg,
+        );
+      }
+      latestAppRelease = release;
+      appUpdateCheckError = null;
+      lastAppUpdateCheckedAt = DateTime.now();
+      final update = compareSemver(release.version, appVersionName) > 0;
+      return (
+        ok: true,
+        hasUpdate: update,
+        release: release,
+        message: update
+            ? '发现新版本 v${release.version}'
+            : '当前已是最新版本 (v$appVersionName)',
+      );
+    } catch (e) {
+      final msg = '检查更新失败：$e';
+      if (!silent) appUpdateCheckError = msg;
+      return (
+        ok: false,
+        hasUpdate: false,
+        release: latestAppRelease,
+        message: msg,
+      );
+    } finally {
+      if (!_disposed) {
+        checkingAppUpdate = false;
+        _bumpApp();
+      }
+    }
+  }
+
+  Future<AppReleaseInfo?> _fetchLatestAppRelease() async {
+    final http = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 7)
+      ..idleTimeout = const Duration(seconds: 8);
+    try {
+      final req = await http
+          .getUrl(Uri.parse(appLatestReleaseApiUrl))
+          .timeout(const Duration(seconds: 7));
+      req.headers.set(HttpHeaders.userAgentHeader, 'MyWRT/$appVersionName');
+      req.headers.set(
+        HttpHeaders.acceptHeader,
+        'application/vnd.github+json',
+      );
+      final resp = await req.close().timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) {
+        await resp.drain<void>();
+        return null;
+      }
+      final body = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 10));
+      final m = asMap(jsonDecode(body));
+      final tagName = (asStr(m['tag_name']) ?? '').trim();
+      final version = tagName.replaceFirst(RegExp(r'^[vV]'), '').trim();
+      if (version.isEmpty) return null;
+      final rawBody = asStr(m['body']) ?? '';
+      final notes = rawBody
+          .split('\n')
+          .map((l) => l.trim().replaceFirst(RegExp(r'^[-*•#]+\s*'), ''))
+          .where((l) => l.isNotEmpty)
+          .take(8)
+          .toList();
+      String? apkUrl;
+      for (final asset in asList(m['assets'])) {
+        if (asset is! Map) continue;
+        final am = asMap(asset);
+        final aName = (asStr(am['name']) ?? '').toLowerCase();
+        final aUrl = asStr(am['browser_download_url']) ?? '';
+        if (aName.endsWith('.apk') && aUrl.isNotEmpty) {
+          apkUrl = aUrl;
+          break;
+        }
+      }
+      return AppReleaseInfo(
+        version: version,
+        tagName: tagName,
+        name: asStr(m['name']) ?? tagName,
+        notes: notes,
+        htmlUrl: asStr(m['html_url']) ?? appReleasesUrl,
+        apkDownloadUrl: apkUrl,
+        publishedDate: (asStr(m['published_at']) ?? '').split('T').first,
+      );
+    } finally {
+      http.close(force: true);
     }
   }
 

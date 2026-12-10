@@ -331,20 +331,25 @@ class FlClashSearchScaffoldBar extends StatelessWidget
     implements PreferredSizeWidget {
   const FlClashSearchScaffoldBar({
     super.key,
-    required this.title,
+    this.title,
+    this.titleBuilder,
     required this.searchOpen,
     required this.searchController,
     required this.searchHint,
     required this.onCloseSearch,
     required this.pillActionsBuilder,
     required this.menuBuilder,
+    this.actions = const [],
+    this.standaloneActions = const [],
+    this.accentActionBuilder,
     this.showBack = true,
     this.listenable,
     this.loading,
     this.searchTrailing,
-  });
+  }) : assert(title != null || titleBuilder != null);
 
-  final Widget title;
+  final Widget? title;
+  final WidgetBuilder? titleBuilder;
   final ValueListenable<bool> searchOpen;
   final TextEditingController searchController;
   final String searchHint;
@@ -352,6 +357,9 @@ class FlClashSearchScaffoldBar extends StatelessWidget
   final List<Widget> Function(BuildContext context) pillActionsBuilder;
   final List<ui.PopupMenuItem> Function()? Function(BuildContext context)
   menuBuilder;
+  final List<Widget> actions;
+  final List<Widget> standaloneActions;
+  final Widget? Function(BuildContext context)? accentActionBuilder;
   final bool showBack;
   final Listenable? listenable;
   final ValueListenable<bool>? loading;
@@ -364,14 +372,16 @@ class FlClashSearchScaffoldBar extends StatelessWidget
 
   @override
   Widget build(BuildContext context) {
+    final cs = context.colorScheme;
     return ui.ScaffoldBar(
       isCompact: false,
       listenable: listenable != null
           ? Listenable.merge([listenable!, searchOpen])
           : searchOpen,
-      loading: loading ?? _idleLoading,
+      loading: _idleLoading,
+      backgroundColor: TopThemeGradient.headerScrimColor(cs),
       builder: (barCtx) => _BouncySearchAppBarRow(
-        title: title,
+        title: titleBuilder?.call(barCtx) ?? title!,
         showBack: showBack,
         searchOpen: searchOpen.value,
         searchController: searchController,
@@ -379,6 +389,9 @@ class FlClashSearchScaffoldBar extends StatelessWidget
         onCloseSearch: onCloseSearch,
         pillActions: pillActionsBuilder(barCtx),
         menuItemsBuilder: menuBuilder(barCtx),
+        extraActions: actions,
+        standaloneActions: standaloneActions,
+        accentAction: accentActionBuilder?.call(barCtx),
         searchTrailing: searchTrailing,
       ),
     );
@@ -395,6 +408,9 @@ class _BouncySearchAppBarRow extends StatefulWidget {
     required this.onCloseSearch,
     required this.pillActions,
     required this.menuItemsBuilder,
+    this.extraActions = const [],
+    this.standaloneActions = const [],
+    this.accentAction,
     this.searchTrailing,
   });
 
@@ -406,6 +422,9 @@ class _BouncySearchAppBarRow extends StatefulWidget {
   final VoidCallback onCloseSearch;
   final List<Widget> pillActions;
   final List<ui.PopupMenuItem> Function()? menuItemsBuilder;
+  final List<Widget> extraActions;
+  final List<Widget> standaloneActions;
+  final Widget? accentAction;
   final Widget? searchTrailing;
 
   @override
@@ -540,6 +559,9 @@ class _BouncySearchAppBarRowState extends State<_BouncySearchAppBarRow>
                             GlassBarActions(
                               pillActions: widget.pillActions,
                               menuItemsBuilder: widget.menuItemsBuilder,
+                              extraActions: widget.extraActions,
+                              standaloneActions: widget.standaloneActions,
+                              accentAction: widget.accentAction,
                               rightPadding: 0,
                             ),
                           ],

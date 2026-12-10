@@ -112,6 +112,7 @@ class _RealtimeStatsPageState extends State<RealtimeStatsPage>
 
         return ui.PrismScaffold(
           backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+          topBackdrop: const TopThemeGradient(),
           bar: RouterScaffoldBar(
             title: const Text('实时信息'),
             showBack: true,

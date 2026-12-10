@@ -7,9 +7,12 @@ import 'package:flutter/foundation.dart';
 import 'mihomo_client.dart';
 import 'models.dart';
 import 'openclash_models.dart';
+import 'proxy_icon_library.dart';
 import 'router_store.dart';
 import 'ssh_service.dart';
 import 'ubus_openclash_ext.dart';
+
+export 'proxy_icon_library.dart';
 
 typedef MihomoClientFactory = MihomoClient Function(
   String baseUrl,
@@ -25,6 +28,7 @@ class OpenClashController {
   OpenClashController({
     required this.store,
     MihomoClientFactory? clientFactory,
+    this.iconUrlFetcher,
   }) : _boundSessionGen = store.sessionGen,
        _clientFactory =
            clientFactory ??
@@ -47,6 +51,7 @@ class OpenClashController {
   final RouterStore store;
   final int _boundSessionGen;
   final MihomoClientFactory _clientFactory;
+  final Future<String> Function(Uri uri)? iconUrlFetcher;
 
   static const int maxTrafficPoints = 60;
   static const int maxClosedConnections = 200;
@@ -124,6 +129,16 @@ class OpenClashController {
   int delayTimeoutMs = 5000;
   bool loadingProxies = false;
   final Set<String> updatingProxyProviders = {};
+
+  // Zashboard-style Proxy Group Icon Libraries & Icon Reflect Rules
+  bool showGroupIcons = true;
+  int proxyGroupIconSize = 24;
+  bool preferIconLibraryOverConfig = false;
+  bool iconCdnAcceleration = true;
+  List<ProxyIconLibrarySource> iconLibraries = const [];
+  List<ProxyIconReflectRule> iconReflectRules = const [];
+  bool loadingIconLibrary = false;
+  ProxyIconResolver? _iconResolver;
 
   // OpenClash & Core Update Check
   bool checkingUpdate = false;
@@ -318,6 +333,45 @@ class OpenClashController {
         endpointOverride = const OpenClashEndpointOverride();
       }
     }
+
+    showGroupIcons = p.getBool('oc_show_group_icons', fallback: true);
+    proxyGroupIconSize = p
+        .getInt('oc_group_icon_size', fallback: 24)
+        .clamp(18, 36);
+    preferIconLibraryOverConfig = p.getBool(
+      'oc_prefer_icon_lib',
+      fallback: false,
+    );
+    iconCdnAcceleration = p.getBool('oc_icon_cdn_accel', fallback: true);
+    final rawLibs = p.getString('oc_icon_libraries', fallback: '');
+    if (rawLibs.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawLibs);
+        if (decoded is List) {
+          iconLibraries = [
+            for (final item in decoded)
+              if (item is Map) ProxyIconLibrarySource.fromJson(asMap(item)),
+          ];
+        }
+      } catch (_) {
+        iconLibraries = const [];
+      }
+    }
+    final rawReflects = p.getString('oc_icon_reflect_rules', fallback: '');
+    if (rawReflects.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawReflects);
+        if (decoded is List) {
+          iconReflectRules = [
+            for (final item in decoded)
+              if (item is Map) ProxyIconReflectRule.fromJson(asMap(item)),
+          ];
+        }
+      } catch (_) {
+        iconReflectRules = const [];
+      }
+    }
+    _iconResolver = null;
   }
 
   Future<void> setProxyViewStyle(ProxyViewStyle style) async {
@@ -2508,6 +2562,371 @@ class OpenClashController {
     } finally {
       _pushBusy(false);
     }
+  }
+
+  // ==================== Zashboard Proxy Group Icon Libraries ====================
+
+  ProxyIconResolver _ensureIconResolver() {
+    return _iconResolver ??= ProxyIconResolver(
+      libraries: iconLibraries,
+      reflectRules: iconReflectRules,
+      preferLibraryOverConfig: preferIconLibraryOverConfig,
+      cdnAcceleration: iconCdnAcceleration,
+    );
+  }
+
+  void _invalidateIconResolver() {
+    _iconResolver = null;
+  }
+
+  int get totalLoadedIcons => iconLibraries
+      .where((l) => l.enabled)
+      .fold<int>(0, (sum, lib) => sum + lib.icons.length);
+
+  int get matchedGroupIconCount {
+    if (!showGroupIcons) return 0;
+    var count = 0;
+    for (final g in orderedGroups) {
+      if (resolveGroupIcon(g) != null) count++;
+    }
+    return count;
+  }
+
+  /// Resolves the final icon URL (or `data:image/...` URI) for a proxy group,
+  /// applying Zashboard `icon-reflect-list`, Mihomo `group.icon`, loaded icon
+  /// libraries, and optional GitHub CDN acceleration.
+  String? resolveGroupIcon(MihomoProxyNode group) {
+    if (!showGroupIcons) return null;
+    return _ensureIconResolver().resolve(
+      groupName: group.name,
+      configIcon: group.icon,
+    );
+  }
+
+  /// Resolves the icon URL specifically for a group name (e.g. in the editor).
+  String? resolveGroupIconByName(String groupName, {String configIcon = ''}) {
+    return _ensureIconResolver().resolve(
+      groupName: groupName,
+      configIcon: configIcon,
+    );
+  }
+
+  /// Deduplicated raster-first list of all icons across enabled libraries for
+  /// visual icon browsing & binding.
+  List<ProxyIconEntry> get allEnabledLibraryIcons {
+    final seen = <String>{};
+    final out = <ProxyIconEntry>[];
+    for (final lib in iconLibraries) {
+      if (!lib.enabled) continue;
+      for (final icon in lib.icons) {
+        if (icon.isSvg) continue;
+        final resolved = ProxyIconUrlHelper.resolveDisplayUrl(
+          icon.url,
+          cdnAcceleration: iconCdnAcceleration,
+        );
+        if (seen.add(resolved)) {
+          out.add(ProxyIconEntry(name: icon.name, url: resolved));
+        }
+      }
+    }
+    return out;
+  }
+
+  Future<void> _persistIconLibraries() async {
+    await store.prefs.setString(
+      'oc_icon_libraries',
+      jsonEncode([for (final l in iconLibraries) l.toJson()]),
+    );
+  }
+
+  Future<void> _persistIconReflectRules() async {
+    await store.prefs.setString(
+      'oc_icon_reflect_rules',
+      jsonEncode([for (final r in iconReflectRules) r.toJson()]),
+    );
+  }
+
+  Future<void> setShowGroupIcons(bool value) async {
+    showGroupIcons = value;
+    await store.prefs.setBool('oc_show_group_icons', value);
+    _bumpProxies();
+  }
+
+  Future<void> setProxyGroupIconSize(int size) async {
+    proxyGroupIconSize = size.clamp(18, 36);
+    await store.prefs.setInt('oc_group_icon_size', proxyGroupIconSize);
+    _bumpProxies();
+  }
+
+  Future<void> setPreferIconLibraryOverConfig(bool value) async {
+    preferIconLibraryOverConfig = value;
+    _invalidateIconResolver();
+    await store.prefs.setBool('oc_prefer_icon_lib', value);
+    _bumpProxies();
+  }
+
+  Future<void> setIconCdnAcceleration(bool value) async {
+    iconCdnAcceleration = value;
+    _invalidateIconResolver();
+    await store.prefs.setBool('oc_icon_cdn_accel', value);
+    _bumpProxies();
+  }
+
+  Future<String> _fetchRemoteText(Uri uri) async {
+    if (iconUrlFetcher != null) {
+      return iconUrlFetcher!(uri);
+    }
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final req = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 10));
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json, text/plain, */*');
+      req.headers.set(HttpHeaders.userAgentHeader, 'MyWRT/1.5');
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      final text = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 12));
+      if (resp.statusCode >= 400) {
+        throw HttpException('HTTP ${resp.statusCode}', uri: uri);
+      }
+      return text;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Loads a remote icon library JSON (Orz-3 / Qure / QuantumultX / Zashboard
+  /// `icon-reflect-list` JSON) and applies it immediately to proxy groups.
+  Future<ActionResult> loadIconLibraryFromUrl(
+    String rawUrl, {
+    String? fallbackUrl,
+    String? nameOverride,
+  }) async {
+    final trimmed = rawUrl.trim();
+    final primaryUri = Uri.tryParse(trimmed);
+    if (primaryUri == null ||
+        !(primaryUri.scheme == 'http' || primaryUri.scheme == 'https')) {
+      return (ok: false, message: '请输入有效的 HTTP/HTTPS 图标库 JSON 链接');
+    }
+    if (loadingIconLibrary) {
+      return (ok: false, message: '正在加载图标库，请稍候');
+    }
+    loadingIconLibrary = true;
+    _bumpProxies();
+    try {
+      String body;
+      String effectiveUrl = trimmed;
+      try {
+        body = await _fetchRemoteText(primaryUri);
+      } catch (primaryErr) {
+        final fb = fallbackUrl?.trim() ?? '';
+        final fbUri = fb.isNotEmpty ? Uri.tryParse(fb) : null;
+        if (fbUri == null) rethrow;
+        body = await _fetchRemoteText(fbUri);
+        effectiveUrl = fb;
+      }
+      if (_disposed) return (ok: false, message: '已取消');
+      final parsed = ProxyIconLibraryParser.parse(
+        body,
+        sourceUrl: effectiveUrl,
+        fallbackName: nameOverride,
+      );
+      if (parsed.isEmpty) {
+        return (
+          ok: false,
+          message: '未识别到有效图标数据，请确认链接返回标准 JSON 图标库或 Zashboard 映射表',
+        );
+      }
+      if (parsed.library != null) {
+        final lib = (nameOverride != null && nameOverride.trim().isNotEmpty)
+            ? parsed.library!.copyWith(name: nameOverride.trim())
+            : parsed.library!;
+        final next = [...iconLibraries];
+        final existingIdx = next.indexWhere(
+          (e) =>
+              e.id == lib.id ||
+              (e.url.isNotEmpty && (e.url == trimmed || e.url == effectiveUrl)),
+        );
+        if (existingIdx >= 0) {
+          next[existingIdx] = lib;
+        } else {
+          next.add(lib);
+        }
+        iconLibraries = next;
+        showGroupIcons = true;
+        _invalidateIconResolver();
+        await store.prefs.setBool('oc_show_group_icons', true);
+        await _persistIconLibraries();
+        _bumpProxies();
+        final matched = matchedGroupIconCount;
+        final suffix = orderedGroups.isNotEmpty
+            ? '，已匹配 $matched/${orderedGroups.length} 个策略组'
+            : '';
+        return (
+          ok: true,
+          message: '已加载 ${lib.name}（${lib.icons.length} 个图标$suffix）',
+        );
+      }
+
+      final added = await _mergeReflectRules(parsed.reflectRules);
+      return (ok: true, message: '已导入 $added 条 Zashboard 图标映射规则');
+    } catch (e) {
+      return (ok: false, message: '加载图标库失败：$e');
+    } finally {
+      loadingIconLibrary = false;
+      _bumpProxies();
+    }
+  }
+
+  Future<ActionResult> refreshIconLibrary(String libraryId) async {
+    final idx = iconLibraries.indexWhere((l) => l.id == libraryId);
+    if (idx < 0) return (ok: false, message: '未找到目标图标库');
+    final lib = iconLibraries[idx];
+    if (lib.url.isEmpty) {
+      return (ok: false, message: '本地导入的图标库不支持在线刷新');
+    }
+    return loadIconLibraryFromUrl(lib.url, nameOverride: lib.name);
+  }
+
+  Future<void> toggleIconLibraryEnabled(String libraryId, bool enabled) async {
+    iconLibraries = [
+      for (final lib in iconLibraries)
+        if (lib.id == libraryId) lib.copyWith(enabled: enabled) else lib,
+    ];
+    _invalidateIconResolver();
+    await _persistIconLibraries();
+    _bumpProxies();
+  }
+
+  Future<void> removeIconLibrary(String libraryId) async {
+    iconLibraries = iconLibraries.where((l) => l.id != libraryId).toList();
+    _invalidateIconResolver();
+    await _persistIconLibraries();
+    _bumpProxies();
+  }
+
+  /// Imports pasted or local-file JSON (supports Orz-3/Qure gallery JSON,
+  /// Zashboard `icon-reflect-list` JSON array, Zashboard full settings backup,
+  /// or simple key-value map).
+  Future<ActionResult> importIconJson(
+    String rawJson, {
+    String? fallbackName,
+  }) async {
+    final parsed = ProxyIconLibraryParser.parse(
+      rawJson,
+      fallbackName: fallbackName,
+    );
+    if (parsed.isEmpty) {
+      return (
+        ok: false,
+        message: 'JSON 解析失败：请粘贴标准图标库 JSON 或 Zashboard 导出的 icon-reflect-list',
+      );
+    }
+    if (parsed.library != null) {
+      final lib = parsed.library!;
+      iconLibraries = [...iconLibraries, lib];
+      showGroupIcons = true;
+      _invalidateIconResolver();
+      await store.prefs.setBool('oc_show_group_icons', true);
+      await _persistIconLibraries();
+      _bumpProxies();
+      return (ok: true, message: '已导入图标库 ${lib.name}（${lib.icons.length} 个图标）');
+    }
+    final count = await _mergeReflectRules(parsed.reflectRules);
+    return (ok: true, message: '已导入 $count 条节点组图标映射规则');
+  }
+
+  Future<int> _mergeReflectRules(List<ProxyIconReflectRule> incoming) async {
+    final next = [...iconReflectRules];
+    var count = 0;
+    for (final rule in incoming) {
+      final key = rule.name.trim().toLowerCase();
+      if (key.isEmpty || !ProxyIconUrlHelper.isValidIconSource(rule.icon)) {
+        continue;
+      }
+      final idx = next.indexWhere((e) => e.name.trim().toLowerCase() == key);
+      if (idx >= 0) {
+        next[idx] = next[idx].copyWith(
+          name: rule.name.trim(),
+          icon: rule.icon.trim(),
+          isRegex: rule.isRegex,
+        );
+      } else {
+        next.add(rule);
+      }
+      count++;
+    }
+    iconReflectRules = next;
+    showGroupIcons = true;
+    _invalidateIconResolver();
+    await store.prefs.setBool('oc_show_group_icons', true);
+    await _persistIconReflectRules();
+    _bumpProxies();
+    return count;
+  }
+
+  Future<void> upsertIconReflectRule({
+    String? id,
+    required String name,
+    required String icon,
+    bool isRegex = false,
+  }) async {
+    final cleanName = name.trim();
+    final cleanIcon = icon.trim();
+    if (cleanName.isEmpty || !ProxyIconUrlHelper.isValidIconSource(cleanIcon)) {
+      return;
+    }
+    final next = [...iconReflectRules];
+    final byId = id != null ? next.indexWhere((r) => r.id == id) : -1;
+    final byName = next.indexWhere(
+      (r) => r.name.trim().toLowerCase() == cleanName.toLowerCase(),
+    );
+    final targetIdx = byId >= 0 ? byId : byName;
+    if (targetIdx >= 0) {
+      next[targetIdx] = next[targetIdx].copyWith(
+        name: cleanName,
+        icon: cleanIcon,
+        isRegex: isRegex,
+      );
+    } else {
+      next.add(
+        ProxyIconReflectRule(
+          id: id ?? 'rule_${DateTime.now().microsecondsSinceEpoch}',
+          name: cleanName,
+          icon: cleanIcon,
+          isRegex: isRegex,
+        ),
+      );
+    }
+    iconReflectRules = next;
+    showGroupIcons = true;
+    _invalidateIconResolver();
+    await store.prefs.setBool('oc_show_group_icons', true);
+    await _persistIconReflectRules();
+    _bumpProxies();
+  }
+
+  Future<void> removeIconReflectRule(String id) async {
+    iconReflectRules = iconReflectRules.where((r) => r.id != id).toList();
+    _invalidateIconResolver();
+    await _persistIconReflectRules();
+    _bumpProxies();
+  }
+
+  Future<void> clearIconReflectRules() async {
+    iconReflectRules = const [];
+    _invalidateIconResolver();
+    await _persistIconReflectRules();
+    _bumpProxies();
+  }
+
+  /// Exports current custom reflection rules in Zashboard `icon-reflect-list` JSON format.
+  String exportZashboardReflectListJson() {
+    return const JsonEncoder.withIndent(
+      '  ',
+    ).convert([for (final r in iconReflectRules) r.toZashboardJson()]);
   }
 
   void dispose() {

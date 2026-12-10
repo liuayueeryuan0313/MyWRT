@@ -12,9 +12,12 @@ import '../ui/dashboard_chrome.dart';
 import '../ui/perf_utils.dart';
 import 'network_share_page.dart';
 import 'openclash/openclash_workspace.dart';
+import 'passwall/passwall_workspace.dart';
+import 'router_file_manager_page.dart';
 import 'ssh_terminal_page.dart';
 
 export 'openclash/openclash_workspace.dart' show OpenClashPage;
+export 'passwall/passwall_workspace.dart' show PassWallPage;
 
 class AppsView extends StatefulWidget {
   const AppsView({
@@ -38,6 +41,7 @@ class AppsView extends StatefulWidget {
 
 class _AppsViewState extends State<AppsView> {
   bool _busyOpenClash = false;
+  bool _busyPassWall = false;
   bool _busyShare = false;
   late TabVisibilityListenable _viewListenable;
 
@@ -84,6 +88,15 @@ class _AppsViewState extends State<AppsView> {
     }
   }
 
+  Future<void> _controlPassWall(String action) async {
+    setState(() => _busyPassWall = true);
+    final res = await widget.store.controlPassWall(action);
+    if (mounted) {
+      setState(() => _busyPassWall = false);
+      showActionToast(context, res);
+    }
+  }
+
   Future<void> _controlNetworkShare(String action) async {
     setState(() => _busyShare = true);
     final res = await widget.store.controlNetworkShare(action);
@@ -107,6 +120,7 @@ class _AppsViewState extends State<AppsView> {
         final cs = context.colorScheme;
         final topPad = MediaQuery.paddingOf(context).top;
         final oc = store.openClash;
+        final pw = store.passWall;
         final ns = store.networkShare;
         final profile = store.activeProfile;
         final sshUser = profile?.username ?? store.username;
@@ -185,6 +199,54 @@ class _AppsViewState extends State<AppsView> {
                 ),
               ),
               openBuilder: (_, _) => SshTerminalPage(store: store),
+            ),
+            const SizedBox(height: 12),
+            ui.OpenContainer<void>(
+              transition: ui.OpenContainerTransition.zoom,
+              closedShape: ui.AppShape.all(DashboardCorner.card),
+              closedBuilder: (context, open) => DashboardCard(
+                onPressed: open,
+                child: Row(
+                  spacing: 14,
+                  children: [
+                    Container(
+                      width: 48,
+                      height: 48,
+                      alignment: Alignment.center,
+                      decoration: ShapeDecoration(
+                        color: cs.primaryContainer,
+                        shape: ui.AppShape.all(16),
+                      ),
+                      child: ui.GlyphIcon(
+                        AppIcons.folderShare,
+                        size: 25,
+                        color: cs.onPrimaryContainer,
+                      ),
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: 4,
+                        children: [
+                          Text('文件管理', style: ui.AppTextStyle.headline.of(context)),
+                          Text(
+                            '查看、编辑和传输路由器文件',
+                            style: ui.AppTextStyle.caption1.of(context).copyWith(
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    ui.GlyphIcon(
+                      ui.Glyphs.chevronForward,
+                      size: 16,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ],
+                ),
+              ),
+              openBuilder: (_, _) => RouterFileManagerPage(store: store),
             ),
 
             // Installed-only App #1: OpenClash (strictly 2 version pills below title)
@@ -300,6 +362,122 @@ class _AppsViewState extends State<AppsView> {
                   ),
                 ),
                 openBuilder: (_, _) => OpenClashPage(store: store),
+              ),
+            ],
+
+            // Installed-only App #2: PassWall / PassWall 2 (same visual card language as OpenClash)
+            if (pw.installed) ...[
+              const SizedBox(height: 12),
+              ui.OpenContainer<void>(
+                transition: ui.OpenContainerTransition.zoom,
+                closedShape: ui.AppShape.all(DashboardCorner.card),
+                closedBuilder: (context, open) => DashboardCard(
+                  padding: const EdgeInsets.all(18),
+                  onPressed: open,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 12,
+                    children: [
+                      Row(
+                        children: [
+                          Container(
+                            width: 48,
+                            height: 48,
+                            decoration: ShapeDecoration(
+                              color: pw.running
+                                  ? cs.primaryContainer.withValues(alpha: 0.45)
+                                  : ui.SurfaceLevel.block.colorOf(cs),
+                              shape: ui.AppShape.all(16),
+                            ),
+                            alignment: Alignment.center,
+                            child: const PassWallBrandIcon(
+                              size: 36,
+                              radius: 11,
+                            ),
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              spacing: 6,
+                              children: [
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    Text(
+                                      pw.displayName,
+                                      style: ui.AppTextStyle.headline.of(
+                                        context,
+                                      ),
+                                    ),
+                                    StatusPill(
+                                      label: pw.running ? '运行中' : '已停止',
+                                      tone: pw.running
+                                          ? StatusTone.success
+                                          : StatusTone.muted,
+                                      showDot: true,
+                                    ),
+                                  ],
+                                ),
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  children: [
+                                    StatusPill(
+                                      label: '模式 ${pw.modeLabel}',
+                                      tone: StatusTone.info,
+                                      compact: true,
+                                    ),
+                                    StatusPill(
+                                      label: pw.nodeCount > 0
+                                          ? '节点 ${pw.nodeCount}'
+                                          : '插件 ${_cleanVersion(pw.version)}',
+                                      tone: StatusTone.muted,
+                                      compact: true,
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                          ui.Switch(
+                            value: pw.running,
+                            onChanged: _busyPassWall
+                                ? null
+                                : (v) => _controlPassWall(
+                                    v ? 'start' : 'stop',
+                                  ),
+                          ),
+                        ],
+                      ),
+                      if (pw.running)
+                        Row(
+                          spacing: 8,
+                          children: [
+                            Expanded(
+                              child: ui.TonalButton(
+                                label: _busyPassWall ? '处理中' : '重启服务',
+                                glyph: AppIcons.refresh,
+                                size: ui.TonalButtonSize.section,
+                                onPressed: _busyPassWall
+                                    ? null
+                                    : () => _controlPassWall('restart'),
+                              ),
+                            ),
+                            Expanded(
+                              child: ui.FilledButton(
+                                onPressed: open,
+                                child: const Text('控制面板'),
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
+                openBuilder: (_, _) => PassWallPage(store: store),
               ),
             ],
 
@@ -421,6 +599,7 @@ class _AppsViewState extends State<AppsView> {
             ],
             // First-ever scan (no cached apps yet): show FlClash bouncing loader
             if (!oc.installed &&
+                !pw.installed &&
                 !ns.installed &&
                 (store.loadingApps || !store.appsEverLoaded)) ...[
               const SizedBox(height: 44),

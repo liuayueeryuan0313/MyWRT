@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:maofan_router/data/app_logger.dart';
 import 'package:maofan_router/data/format_utils.dart';
 import 'package:maofan_router/data/models.dart';
 import 'package:maofan_router/data/openclash_controller.dart';
@@ -14,8 +15,13 @@ import 'package:maofan_router/data/ubus_client.dart';
 import 'package:maofan_router/data/ubus_openwrt_ext.dart';
 import 'package:maofan_router/main.dart';
 import 'package:maofan_router/ui/app_icons.dart';
+import 'package:maofan_router/ui/dashboard_chrome.dart';
 import 'package:maofan_router/ui/localizations.dart';
 import 'package:maofan_router/ui/perf_utils.dart';
+import 'package:maofan_router/ui/qr_code.dart';
+import 'package:maofan_router/views/connections_view.dart';
+import 'package:maofan_router/views/dashboard_view.dart';
+import 'package:maofan_router/views/login_view.dart';
 import 'package:maofan_router/views/settings_view.dart';
 import 'package:prism_ui/prism_ui.dart' as ui;
 
@@ -1018,7 +1024,7 @@ void main() {
       store.dispose();
     });
 
-    test('blocks login and probeLogin when router does not have MaoFan installed', () async {
+    test('connects in OpenWrt fallback mode with maofanMissing=true while probeLogin still enforces MaoFan', () async {
       final noMaoFanClient = UbusClient(
         postOverride: (uri, body) async {
           final req = jsonDecode(body) as Map<String, dynamic>;
@@ -1040,9 +1046,32 @@ void main() {
               'result': [4], // Object not found
             });
           }
+          if (obj == 'system' && method == 'board') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [
+                0,
+                {
+                  'model': 'Plain OpenWrt Device',
+                  'hostname': 'OpenWrt',
+                  'release': {'description': 'OpenWrt 24.10.0'},
+                },
+              ],
+            });
+          }
           return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [0, {}]});
         },
       );
+      final probeRes = await noMaoFanClient.probeLogin(
+        baseUrl: 'http://10.0.0.1',
+        username: 'root',
+        password: 'secret',
+        requireMaoFan: true,
+      );
+      expect(probeRes.ok, isFalse);
+      expect(probeRes.message, contains('MaoFan'));
+
       final store = RouterStore(
         client: noMaoFanClient,
         prefs: PrefsStore.inMemory(),
@@ -1054,9 +1083,11 @@ void main() {
         password: 'secret',
         remember: false,
       );
-      expect(res.ok, isFalse);
+      expect(res.ok, isTrue);
       expect(res.message, contains('MaoFan'));
-      expect(store.loggedIn, isFalse);
+      expect(store.loggedIn, isTrue);
+      expect(store.maofanMissing, isTrue);
+      expect(store.snapshot?.board.model, 'Plain OpenWrt Device');
       store.dispose();
     });
 
@@ -1292,16 +1323,35 @@ void main() {
           }
         }
 
-        // Open top-right App Settings page & verify version + pure App settings
+        // Open top-right App Settings page & verify Appearance entry, Update Check, and About
         await tester.tap(find.byTooltip('应用设置'));
         await settle(tester);
         expect(find.text('应用设置'), findsOneWidget);
-        expect(find.text('液态玻璃'), findsOneWidget);
-        expect(
-          find.textContaining('MyWRT v${PrefsStore.fallbackVersionName}'),
-          findsOneWidget,
-        );
+        expect(find.text('外观'), findsOneWidget);
+        expect(find.text('检查更新'), findsOneWidget);
+        expect(find.text('每次打开自动检查更新'), findsOneWidget);
+        expect(find.text('关于'), findsOneWidget);
         expect(tester.takeException(), isNull);
+
+        // Open Appearance sub-page
+        await tester.tap(find.text('外观'));
+        await settle(tester);
+        expect(find.text('液态玻璃'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.byTooltip('返回'));
+        await settle(tester);
+
+        // Open About sub-page
+        await tester.tap(find.text('关于'));
+        await settle(tester);
+        expect(find.text('MyWRT'), findsOneWidget);
+        expect(find.text('项目主页'), findsOneWidget);
+        expect(find.text('反馈（Issues）'), findsOneWidget);
+        expect(find.text('开发者主页'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.byTooltip('返回'));
+        await settle(tester);
+
         await tester.tap(find.byTooltip('返回'));
         await settle(tester);
         expect(tester.takeException(), isNull);
@@ -1853,7 +1903,7 @@ void main() {
       store.dispose();
     });
 
-    test('MaoFan gate rejects empty {} payload & ubus code 3, and PackageBackend unknown refuses feed writes', () async {
+    test('Empty {} & ubus code 3 mark maofanMissing=true while PackageBackend unknown refuses feed writes', () async {
       expect(SnapshotResponse.isValidPayload(const {}), isFalse);
       expect(SnapshotResponse.isValidPayload({'board': {'model': 'R1'}}), isTrue);
 
@@ -1885,7 +1935,8 @@ void main() {
         password: 'pw',
         remember: false,
       );
-      expect(resEmpty.ok, isFalse);
+      expect(resEmpty.ok, isTrue);
+      expect(storeEmpty.maofanMissing, isTrue);
       expect(resEmpty.message, contains('MaoFan'));
       storeEmpty.dispose();
 
@@ -1917,7 +1968,8 @@ void main() {
         password: 'pw',
         remember: false,
       );
-      expect(resC3.ok, isFalse);
+      expect(resC3.ok, isTrue);
+      expect(storeC3.maofanMissing, isTrue);
       expect(resC3.message, contains('MaoFan'));
       storeC3.dispose();
 
@@ -2927,6 +2979,824 @@ void main() {
           'hour': '5',
           'minute': '0',
         });
+      },
+    );
+  });
+
+  group('Error Code Diagnostics & Hint Dialog', () {
+    setUp(resetErrorCodeDialogState);
+
+    test('UbusClient handles JSON-RPC -32000 for MaoFan and generic objects', () async {
+      final client = UbusClient(
+        postOverride: (uri, body) async {
+          final req = jsonDecode(body) as Map<String, dynamic>;
+          final params = req['params'] as List<dynamic>;
+          final obj = params[1] as String;
+          final method = params[2] as String;
+          final id = req['id'];
+          if (obj == 'session' && method == 'login') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': [0, {'ubus_rpc_session': 'sid-32000'}],
+            });
+          }
+          if (obj == 'maofan' || obj == 'openclash') {
+            return jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'error': {'code': -32000, 'message': 'Object not found'},
+            });
+          }
+          return jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': [0, {}]});
+        },
+      );
+      await client.login(baseUrl: 'http://10.0.0.1', username: 'root', password: 'pw');
+
+      await expectLater(
+        client.fetchSnapshotWithRaw(),
+        throwsA(
+          isA<UbusException>()
+              .having((e) => e.code, 'code', -32000)
+              .having((e) => e.message, 'message', contains('MaoFan'))
+              .having((e) => e.message, 'message', contains('-32000')),
+        ),
+      );
+
+      await expectLater(
+        client.call('openclash', 'status'),
+        throwsA(
+          isA<UbusException>()
+              .having((e) => e.code, 'code', -32000)
+              .having((e) => e.message, 'message', contains('未找到接口对象 openclash'))
+              .having((e) => e.message, 'message', contains('-32000')),
+        ),
+      );
+      client.dispose();
+    });
+
+    test('ErrorCodeHint resolves JSON-RPC, uBus, HTTP codes and ignores plain notices', () {
+      final maofan32000 = ErrorCodeHint.resolve(
+        '${UbusClient.maofanRequiredMessage} (-32000)',
+      );
+      expect(maofan32000, isNotNull);
+      expect(maofan32000!.code, -32000);
+      expect(maofan32000.codeLabel, '-32000');
+      expect(maofan32000.title, contains('MaoFan'));
+
+      final generic32000 = ErrorCodeHint.resolve('Object not found (-32000)');
+      expect(generic32000, isNotNull);
+      expect(generic32000!.code, -32000);
+      expect(generic32000.title, contains('uBus'));
+
+      final unsigned32000 = ErrorCodeHint.resolve('报错32000');
+      expect(unsigned32000, isNotNull);
+      expect(unsigned32000!.code, -32000);
+
+      final acl32002 = ErrorCodeHint.resolve(
+        '路由器 rpcd 未授权执行 uci.set (-32002)',
+      );
+      expect(acl32002, isNotNull);
+      expect(acl32002!.code, -32002);
+      expect(acl32002.title, contains('rpcd'));
+
+      final ubus6 = ErrorCodeHint.resolve('访问权限不足或会话已过期 (uci.set, ubus 6)');
+      expect(ubus6, isNotNull);
+      expect(ubus6!.code, 6);
+      expect(ubus6.codeLabel, 'ubus 6');
+
+      final http404 = ErrorCodeHint.resolve('路由器 HTTP 响应异常 (404)');
+      expect(http404, isNotNull);
+      expect(http404!.code, 404);
+      expect(http404.codeLabel, 'HTTP 404');
+
+      expect(ErrorCodeHint.resolve('请先填写路由器 IP 或域名'), isNull);
+      expect(ErrorCodeHint.resolve('连接路由器超时，请检查局域网连接与地址'), isNull);
+      expect(ErrorCodeHint.resolve('已保存 192.168.1.1 (12ms)'), isNull);
+    });
+
+    testWidgets(
+      'showToast with error code opens Prism UI diagnostic dialog and plain error does not',
+      (WidgetTester tester) async {
+        late BuildContext hostContext;
+        final scheme = ui.ColorScheme.fromSeed(
+          seedColor: const Color(0xFF007AFF),
+          brightness: Brightness.light,
+        );
+        await tester.pumpWidget(
+          ui.PrismApp(
+            title: 'MyWRT Test',
+            theme: ui.ThemeData(colorScheme: scheme),
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: const [Locale('zh', 'CN')],
+            localizationsDelegates: const [
+              MaofanLocalizationsDelegate(),
+              GlobalWidgetsLocalizations.delegate,
+            ],
+            home: Builder(
+              builder: (context) {
+                hostContext = context;
+                return const ui.Surface(child: SizedBox.expand());
+              },
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // Plain error message without an error code should NOT pop a dialog.
+        showToast(
+          hostContext,
+          '请先填写路由器 IP 或域名',
+          level: ui.BannerLevel.error,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.text('我知道了'), findsNothing);
+
+        // Error message containing -32000 should automatically pop the hint dialog.
+        showToast(
+          hostContext,
+          '未找到接口对象 openclash (-32000)',
+          level: ui.BannerLevel.error,
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+
+        expect(find.text('未找到 uBus 接口对象'), findsOneWidget);
+        expect(find.text('-32000'), findsOneWidget);
+        expect(find.text('常见原因'), findsOneWidget);
+        expect(find.text('排查建议'), findsOneWidget);
+        expect(find.text('复制报错'), findsOneWidget);
+        expect(find.text('我知道了'), findsOneWidget);
+
+        await tester.tap(find.text('我知道了'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.text('未找到 uBus 接口对象'), findsNothing);
+        // Drain BannerHost auto-dismiss timer cleanly.
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    testWidgets(
+      'AppSettingsPage supports auto/manual app update check, Appearance page, and About page',
+      (WidgetTester tester) async {
+        var fetchCalls = 0;
+        final prefs = PrefsStore.inMemory();
+        final store = RouterStore(
+          prefs: prefs,
+          appReleaseFetcher: () async {
+            fetchCalls++;
+            return const AppReleaseInfo(
+              version: '9.9.9',
+              tagName: 'v9.9.9',
+              name: 'MyWRT v9.9.9',
+              notes: ['新增节点组图标库', '新增错误代码诊断弹窗'],
+              htmlUrl: 'https://github.com/liuayueeryuan0313/MyWRT/releases/tag/v9.9.9',
+              apkDownloadUrl: 'https://github.com/liuayueeryuan0313/MyWRT/releases/download/v9.9.9/MyWRT-v9.9.9-arm64.apk',
+              publishedDate: '2026-12-10',
+            );
+          },
+        );
+        addTearDown(store.dispose);
+
+        // Auto-check fires once on init when enabled by default.
+        await store.init();
+        await tester.pump();
+        expect(store.autoCheckAppUpdate, isTrue);
+        expect(fetchCalls, 1);
+        expect(store.hasAppUpdate, isTrue);
+
+        // Disabling auto-check persists and skips check on next launch.
+        await store.setAutoCheckAppUpdate(false);
+        expect(prefs.getBool('autoCheckAppUpdate', fallback: true), isFalse);
+        final store2 = RouterStore(
+          prefs: prefs,
+          appReleaseFetcher: () async {
+            fetchCalls++;
+            return null;
+          },
+        );
+        addTearDown(store2.dispose);
+        await store2.init();
+        expect(fetchCalls, 1);
+
+        final scheme = ui.ColorScheme.fromSeed(
+          seedColor: const Color(0xFF2F6BFF),
+          brightness: Brightness.light,
+        );
+        await tester.pumpWidget(
+          ui.PrismApp(
+            title: 'Settings Test',
+            theme: ui.ThemeData(colorScheme: scheme),
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: const [Locale('zh', 'CN')],
+            localizationsDelegates: const [
+              MaofanLocalizationsDelegate(),
+              GlobalWidgetsLocalizations.delegate,
+            ],
+            builder: (context, child) {
+              final size = MediaQuery.sizeOf(context);
+              return ui.ViewScope(
+                size: size,
+                isMobile: size.width < 700,
+                child: child!,
+              );
+            },
+            home: AppSettingsPage(store: store),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.text('外观'), findsOneWidget);
+        expect(find.text('检查更新'), findsOneWidget);
+        expect(find.text('每次打开自动检查更新'), findsOneWidget);
+        expect(find.text('新版本 v9.9.9'), findsOneWidget);
+        expect(find.text('前往下载'), findsOneWidget);
+        expect(find.text('关于'), findsOneWidget);
+
+        // Trigger manual check button.
+        await tester.tap(find.text('立即检查'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(fetchCalls, 2);
+
+        // Navigate into About page and verify all required sections.
+        await tester.ensureVisible(find.text('关于'));
+        await tester.pump();
+        await tester.tap(find.text('关于'));
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+
+        expect(find.text('MyWRT'), findsOneWidget);
+        expect(find.text('项目主页'), findsOneWidget);
+        expect(find.text('反馈（Issues）'), findsOneWidget);
+        expect(find.text('开发者主页'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.text('版权声明'),
+          300,
+          scrollable: find.descendant(
+            of: find.byType(AboutPage),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        expect(find.text('第三方库声明'), findsOneWidget);
+        expect(find.text('版权声明'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pump(const Duration(seconds: 5));
+      },
+    );
+
+    test(
+      'AppLogger retains strictly the latest 3 app launches, redacts secrets, and builds export text',
+      () async {
+        final prefs = PrefsStore.inMemory();
+        final logger = AppLogger.instance;
+        logger.resetForTest();
+        addTearDown(logger.resetForTest);
+
+        // Simulate 4 consecutive app launches.
+        for (var i = 1; i <= 4; i++) {
+          await logger.init(prefs, appVersion: 'v1.5.9 ($i)', platformLabel: 'android');
+          logger.info('Test', 'Launch #$i event password=supersecret token=abc123');
+          await logger.flush();
+        }
+
+        expect(logger.sessionCount, 3);
+        expect(logger.sessions.map((s) => s.appVersion).toList(), [
+          'v1.5.9 (2)',
+          'v1.5.9 (3)',
+          'v1.5.9 (4)',
+        ]);
+
+        final exported = logger.buildExportText();
+        expect(exported, isNot(contains('Launch #1 event')));
+        expect(exported, contains('Launch #2 event'));
+        expect(exported, contains('Launch #4 event'));
+        expect(exported, isNot(contains('supersecret')));
+        expect(exported, isNot(contains('abc123')));
+        expect(exported, contains('password=***'));
+        expect(exported, contains('token=***'));
+      },
+    );
+
+    testWidgets(
+      'TopThemeGradient renders in light & dark themes and AppSettingsPage shows log export controls',
+      (WidgetTester tester) async {
+        final prefs = PrefsStore.inMemory();
+        final store = RouterStore(prefs: prefs);
+        addTearDown(store.dispose);
+        await store.init();
+
+        for (final brightness in const [Brightness.light, Brightness.dark]) {
+          final scheme = ui.ColorScheme.fromSeed(
+            seedColor: const Color(0xFF7C5CFF),
+            brightness: brightness,
+          );
+          await tester.pumpWidget(
+            ui.PrismApp(
+              title: 'Theme Gradient Test',
+              theme: ui.ThemeData(colorScheme: scheme),
+              locale: const Locale('zh', 'CN'),
+              supportedLocales: const [Locale('zh', 'CN')],
+              localizationsDelegates: const [
+                MaofanLocalizationsDelegate(),
+                GlobalWidgetsLocalizations.delegate,
+              ],
+              builder: (context, child) {
+                final size = MediaQuery.sizeOf(context);
+                return ui.ViewScope(
+                  size: size,
+                  isMobile: size.width < 700,
+                  child: child!,
+                );
+              },
+              home: AppSettingsPage(store: store),
+            ),
+          );
+          await tester.pump();
+          expect(find.byType(TopThemeGradient), findsOneWidget);
+          expect(find.text('运行日志'), findsOneWidget);
+          expect(find.text('查看日志'), findsOneWidget);
+          expect(find.text('导出日志'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    test(
+      'QrMatrix encodes ISO/IEC 18004 QR codes (V1-V10) with zero RS syndrome and exact UTF-8 round-trip decode',
+      () {
+        // Verify Wi-Fi payload escaping per Wi-Fi Alliance / ZXing spec
+        expect(
+          WifiQrFormatter.buildPayload(
+            ssid: r'My;WiFi:5G\Home',
+            password: r'p@ss;word:"123"',
+            encryption: 'sae-mixed',
+            hidden: true,
+          ),
+          r'WIFI:T:WPA;S:My\;WiFi\:5G\\Home;P:p@ss\;word\:\"123\";H:true;;',
+        );
+        expect(
+          WifiQrFormatter.buildPayload(
+            ssid: 'GuestOpen',
+            password: '',
+            encryption: 'none',
+          ),
+          'WIFI:T:nopass;S:GuestOpen;;',
+        );
+
+        // Independent round-trip decoder verifying format BCH, finder patterns,
+        // unmasking, block de-interleaving, GF(256) RS syndromes, and UTF-8 text.
+        int gfMul(int x, int y) {
+          var z = 0;
+          for (var i = 7; i >= 0; i--) {
+            z = (z << 1) ^ ((z >> 7) * 0x11D);
+            if (((y >> i) & 1) == 1) z ^= x;
+          }
+          return z;
+        }
+
+        const specs = [
+          (v: 1, total: 16, ecc: 10, g1b: 1, g1d: 16, g2b: 0, g2d: 0),
+          (v: 2, total: 28, ecc: 16, g1b: 1, g1d: 28, g2b: 0, g2d: 0),
+          (v: 3, total: 44, ecc: 26, g1b: 1, g1d: 44, g2b: 0, g2d: 0),
+          (v: 4, total: 64, ecc: 18, g1b: 2, g1d: 32, g2b: 0, g2d: 0),
+          (v: 5, total: 86, ecc: 24, g1b: 2, g1d: 43, g2b: 0, g2d: 0),
+          (v: 6, total: 108, ecc: 16, g1b: 4, g1d: 27, g2b: 0, g2d: 0),
+          (v: 7, total: 124, ecc: 18, g1b: 4, g1d: 31, g2b: 0, g2d: 0),
+          (v: 8, total: 154, ecc: 22, g1b: 2, g1d: 38, g2b: 2, g2d: 39),
+          (v: 9, total: 182, ecc: 22, g1b: 3, g1d: 36, g2b: 2, g2d: 37),
+          (v: 10, total: 216, ecc: 26, g1b: 4, g1d: 43, g2b: 1, g2d: 44),
+        ];
+        const alignMap = {
+          1: <int>[],
+          2: [6, 18],
+          3: [6, 22],
+          4: [6, 26],
+          5: [6, 30],
+          6: [6, 34],
+          7: [6, 22, 38],
+          8: [6, 24, 42],
+          9: [6, 26, 46],
+          10: [6, 28, 50],
+        };
+
+        String decodeMatrix(QrMatrix q) {
+          final size = q.size;
+          final v = q.version;
+          // 1. Read format bits from top-left and verify BCH(15,5)
+          var fmt = 0;
+          for (var i = 0; i <= 5; i++) {
+            fmt = (fmt << 1) | (q.isDark(8, i) ? 1 : 0);
+          }
+          fmt = (fmt << 1) | (q.isDark(8, 7) ? 1 : 0);
+          fmt = (fmt << 1) | (q.isDark(8, 8) ? 1 : 0);
+          fmt = (fmt << 1) | (q.isDark(7, 8) ? 1 : 0);
+          for (var i = 5; i >= 0; i--) {
+            fmt = (fmt << 1) | (q.isDark(i, 8) ? 1 : 0);
+          }
+          final unmaskedFmt = fmt ^ 0x5412;
+          final eccLevel = (unmaskedFmt >> 13) & 3;
+          final mask = (unmaskedFmt >> 10) & 7;
+          expect(eccLevel, 0, reason: 'ECC level M = 00');
+          expect(q.isDark(4 * v + 9, 8), isTrue, reason: 'Mandatory dark module');
+
+          // 2. Mark function modules to extract data bits
+          final isFunc = List<bool>.filled(size * size, false);
+          void markFinder(int top, int left) {
+            for (var dr = -1; dr <= 7; dr++) {
+              for (var dc = -1; dc <= 7; dc++) {
+                final r = top + dr, c = left + dc;
+                if (r >= 0 && r < size && c >= 0 && c < size) {
+                  isFunc[r * size + c] = true;
+                }
+              }
+            }
+          }
+          markFinder(0, 0);
+          markFinder(0, size - 7);
+          markFinder(size - 7, 0);
+          for (var i = 0; i < size; i++) {
+            isFunc[6 * size + i] = true;
+            isFunc[i * size + 6] = true;
+          }
+          for (final cr in alignMap[v]!) {
+            for (final cc in alignMap[v]!) {
+              if ((cr <= 8 && cc <= 8) ||
+                  (cr <= 8 && cc >= size - 9) ||
+                  (cr >= size - 9 && cc <= 8)) {
+                continue;
+              }
+              for (var dr = -2; dr <= 2; dr++) {
+                for (var dc = -2; dc <= 2; dc++) {
+                  isFunc[(cr + dr) * size + (cc + dc)] = true;
+                }
+              }
+            }
+          }
+          for (var i = 0; i <= 8; i++) {
+            isFunc[8 * size + i] = true;
+            isFunc[i * size + 8] = true;
+          }
+          for (var i = 0; i < 8; i++) {
+            isFunc[8 * size + (size - 1 - i)] = true;
+          }
+          for (var i = 0; i < 7; i++) {
+            isFunc[(size - 1 - i) * size + 8] = true;
+          }
+          isFunc[(4 * v + 9) * size + 8] = true;
+          if (v >= 7) {
+            for (var i = 0; i < 18; i++) {
+              final a = size - 11 + (i % 3);
+              final b = i ~/ 3;
+              isFunc[b * size + a] = true;
+              isFunc[a * size + b] = true;
+            }
+          }
+
+          bool maskBit(int r, int c) => switch (mask) {
+            0 => (r + c) % 2 == 0,
+            1 => r % 2 == 0,
+            2 => c % 3 == 0,
+            3 => (r + c) % 3 == 0,
+            4 => ((r ~/ 2) + (c ~/ 3)) % 2 == 0,
+            5 => ((r * c) % 2) + ((r * c) % 3) == 0,
+            6 => (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
+            _ => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+          };
+
+          final bits = <int>[];
+          var upward = true;
+          for (var col = size - 1; col >= 1; col -= 2) {
+            if (col == 6) col = 5;
+            for (var i = 0; i < size; i++) {
+              final r = upward ? size - 1 - i : i;
+              for (var dc = 0; dc < 2; dc++) {
+                final c = col - dc;
+                if (isFunc[r * size + c]) continue;
+                var dark = q.isDark(r, c);
+                if (maskBit(r, c)) dark = !dark;
+                bits.add(dark ? 1 : 0);
+              }
+            }
+            upward = !upward;
+          }
+
+          final spec = specs[v - 1];
+          final totalBlocks = spec.g1b + spec.g2b;
+          final cwCount = spec.total + totalBlocks * spec.ecc;
+          final codewords = List<int>.generate(cwCount, (idx) {
+            var b = 0;
+            for (var j = 0; j < 8; j++) {
+              b = (b << 1) | bits[idx * 8 + j];
+            }
+            return b;
+          });
+
+          // De-interleave data + ECC blocks
+          final dataBlocks = [
+            for (var i = 0; i < spec.g1b; i++) <int>[],
+            for (var i = 0; i < spec.g2b; i++) <int>[],
+          ];
+          final eccBlocks = [
+            for (var i = 0; i < totalBlocks; i++) <int>[],
+          ];
+          var pos = 0;
+          final maxData = spec.g2b > 0 ? spec.g2d : spec.g1d;
+          for (var i = 0; i < maxData; i++) {
+            for (var b = 0; b < totalBlocks; b++) {
+              final cap = b < spec.g1b ? spec.g1d : spec.g2d;
+              if (i < cap) dataBlocks[b].add(codewords[pos++]);
+            }
+          }
+          for (var i = 0; i < spec.ecc; i++) {
+            for (var b = 0; b < totalBlocks; b++) {
+              eccBlocks[b].add(codewords[pos++]);
+            }
+          }
+
+          // Verify Reed-Solomon syndrome == 0 at roots alpha^0 .. alpha^(ecc-1)
+          for (var b = 0; b < totalBlocks; b++) {
+            final full = [...dataBlocks[b], ...eccBlocks[b]];
+            var root = 1;
+            for (var s = 0; s < spec.ecc; s++) {
+              var eval = 0;
+              for (final coeff in full) {
+                eval = gfMul(eval, root) ^ coeff;
+              }
+              expect(eval, 0, reason: 'RS syndrome non-zero at V$v block $b root $s');
+              root = gfMul(root, 0x02);
+            }
+          }
+
+          final allData = [for (final blk in dataBlocks) ...blk];
+          final dataBits = <int>[];
+          for (final byte in allData) {
+            for (var j = 7; j >= 0; j--) {
+              dataBits.add((byte >> j) & 1);
+            }
+          }
+          int readBits(int start, int len) {
+            var val = 0;
+            for (var i = 0; i < len; i++) {
+              val = (val << 1) | dataBits[start + i];
+            }
+            return val;
+          }
+
+          expect(readBits(0, 4), 0x4, reason: 'Byte mode indicator');
+          final countBits = v <= 9 ? 8 : 16;
+          final byteLen = readBits(4, countBits);
+          final outBytes = <int>[];
+          var bitPos = 4 + countBits;
+          for (var i = 0; i < byteLen; i++) {
+            outBytes.add(readBits(bitPos, 8));
+            bitPos += 8;
+          }
+          return utf8.decode(outBytes);
+        }
+
+        final cases = [
+          'WIFI:T:nopass;S:Home;;', // V2
+          'WIFI:T:WPA;S:MyWRT_5G;P:SuperSecret2026;;', // V3
+          'WIFI:T:WPA;S:客厅无线_5G;P:MyWRT\\;Pass\\:2026;;', // V3-V4 UTF-8
+          'WIFI:T:WPA;S:${'A' * 30};P:${'B' * 60};;', // V6 multi-block
+          'WIFI:T:WPA;S:${'X' * 30};P:${'Y' * 120};;', // V8 2-group interleave + version info
+          'WIFI:T:WPA;S:${'Z' * 30};P:${'W' * 165};;', // V10 16-bit byte count + version info
+        ];
+        for (final text in cases) {
+          final q = QrMatrix.encode(text);
+          expect(decodeMatrix(q), text);
+        }
+      },
+    );
+
+    testWidgets(
+      'Home UI refinements: CPU temp without label, Wi-Fi QR sheet, bottom Edit button, long-press edit, PassWall card, MaoFan banner, Clients/Connections top-right search, and Login HTTPS/SSH key',
+      (WidgetTester tester) async {
+        tester.view.physicalSize = const Size(430, 932);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        // 1. Verify LoginView restores HTTP/HTTPS, Web/SSH ports, SSH private key & MyWrtBrandIcon
+        final loginStore = RouterStore(prefs: PrefsStore.inMemory());
+        addTearDown(loginStore.dispose);
+        await loginStore.init();
+        await tester.pumpWidget(
+          ui.PrismApp(
+            title: 'Login Test',
+            theme: ui.ThemeData(
+              colorScheme: ui.ColorScheme.fromSeed(
+                seedColor: const Color(0xFF2F6BFF),
+                brightness: Brightness.light,
+              ),
+            ),
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: const [Locale('zh', 'CN')],
+            localizationsDelegates: const [
+              MaofanLocalizationsDelegate(),
+              GlobalWidgetsLocalizations.delegate,
+            ],
+            builder: (context, child) {
+              final size = MediaQuery.sizeOf(context);
+              return ui.ViewScope(
+                size: size,
+                isMobile: size.width < 700,
+                child: child!,
+              );
+            },
+            home: LoginView(store: loginStore),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(MyWrtBrandIcon), findsOneWidget);
+        expect(find.text('HTTPS'), findsOneWidget);
+        expect(find.text('私钥登录'), findsOneWidget);
+        await tester.tap(find.text('私钥登录'));
+        await tester.pump();
+        expect(find.text('从文件导入'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // 2. Verify Main Shell with Demo router (has Wi-Fi SSIDs + PassWall)
+        final store = RouterStore(prefs: PrefsStore.inMemory());
+        addTearDown(store.dispose);
+        await store.init();
+        await store.enterDemoMode();
+        await store.refreshNetwork();
+        await store.refreshApps();
+        await store.addDashboardCard(DashboardCardId.passwall);
+
+        await tester.pumpWidget(MaofanRouterApp(store: store));
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+
+        final dock = find.byType(ui.NavigationDock);
+        expect(ui.NavigationDock.heightOf(tester.element(dock)), 62.0);
+        expect(tester.widget<ui.NavigationDock>(dock).compact, isFalse);
+
+        // Hero card displays bare CPU temperature without "口连通" text
+        expect(find.textContaining('口连通'), findsNothing);
+        expect(find.textContaining('°C'), findsWidgets);
+
+        // QR code button sits to the left of refresh button and opens Wi-Fi QR sheet
+        final qrBtn = find.byTooltip('Wi-Fi 二维码');
+        final refreshBtn = find.byTooltip('刷新');
+        expect(qrBtn, findsOneWidget);
+        expect(
+          find.ancestor(of: qrBtn, matching: find.byType(ui.GooSurface)),
+          findsNothing,
+        );
+        expect(
+          tester.getCenter(qrBtn).dx,
+          lessThan(tester.getCenter(refreshBtn).dx),
+        );
+        await tester.tap(qrBtn);
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+        expect(find.text('Wi-Fi 快速连接'), findsOneWidget);
+        expect(find.byType(QrCodeView), findsOneWidget);
+        expect(find.text('MyWRT_5G'), findsWidgets);
+        expect(find.text('MyWRT_2.4G'), findsOneWidget);
+        // Switch SSID at top of sheet
+        await tester.tap(find.text('MyWRT_2.4G'));
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.tap(find.byTooltip('关闭'));
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+
+        // Scroll to bottom of Home: PassWall card + "编辑主页" button visible
+        final homeScrollable = find
+            .descendant(
+              of: find.byType(DashboardView),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        final expandedHeight = tester.getSize(dock).height;
+        await tester.timedDrag(
+          homeScrollable, const Offset(0, -180),
+          const Duration(milliseconds: 420),
+        );
+        await tester.pump(const Duration(milliseconds: 320));
+        expect(tester.widget<ui.NavigationDock>(dock).compact, isTrue);
+        expect(tester.getSize(dock).height, lessThan(expandedHeight));
+        final appsLabel = find.descendant(of: dock, matching: find.text('应用'));
+        expect(appsLabel, findsNothing);
+        await tester.timedDrag(
+          homeScrollable, const Offset(0, 170),
+          const Duration(milliseconds: 420),
+        );
+        await tester.pump(const Duration(milliseconds: 320));
+        expect(tester.widget<ui.NavigationDock>(dock).compact, isFalse);
+        expect(tester.getSize(dock).height, expandedHeight);
+        expect(appsLabel, findsWidgets);
+        await tester.scrollUntilVisible(
+          find.text('编辑主页'),
+          350,
+          scrollable: homeScrollable,
+        );
+        expect(find.text('PassWall'), findsWidgets);
+        expect(find.text('编辑主页'), findsOneWidget);
+
+        // Tap bottom "编辑主页" button to enter edit mode, then exit
+        await tester.tap(find.text('编辑主页'));
+        await tester.pump(const Duration(milliseconds: 220));
+        expect(store.dashboardEditing, isTrue);
+        await tester.tap(find.byTooltip('完成编辑'));
+        await tester.pump(const Duration(milliseconds: 220));
+        expect(store.dashboardEditing, isFalse);
+
+        // Scroll back up so "网络流量" card is visible, then long-press to enter edit mode
+        await tester.ensureVisible(find.text('网络流量'));
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.longPress(find.text('网络流量'));
+        await tester.pump(const Duration(milliseconds: 220));
+        expect(store.dashboardEditing, isTrue);
+        await tester.tap(find.byTooltip('完成编辑'));
+        await tester.pump(const Duration(milliseconds: 220));
+
+        // Persistent red MaoFan missing banner appears at top when maofanMissing=true
+        store.maofanMissing = true;
+        store.appRevision.value++;
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.byType(MaofanMissingBanner), findsOneWidget);
+        expect(find.text('复制命令'), findsOneWidget);
+        store.maofanMissing = false;
+        store.appRevision.value++;
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(find.byType(MaofanMissingBanner), findsNothing);
+
+        // Switch to Clients tab: no inline SearchField; top-right search button opens bouncy search bar
+        await tester.tap(
+          find.descendant(of: dock, matching: find.bySemanticsLabel('终端')),
+        );
+        for (var i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+        final clientsSearch = find.byTooltip('搜索终端');
+        expect(clientsSearch, findsOneWidget);
+        expect(
+          find.ancestor(of: clientsSearch, matching: find.byType(ui.GooSurface)),
+          findsNothing,
+        );
+        expect(find.byType(ui.SearchField), findsNothing);
+        await tester.tap(clientsSearch);
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+        expect(find.byType(ui.SearchField), findsOneWidget);
+
+        // ConnectionsPage also moves search to top-right
+        await tester.pumpWidget(
+          ui.PrismApp(
+            title: 'Connections Test',
+            theme: ui.ThemeData(
+              colorScheme: ui.ColorScheme.fromSeed(
+                seedColor: const Color(0xFF2F6BFF),
+                brightness: Brightness.light,
+              ),
+            ),
+            locale: const Locale('zh', 'CN'),
+            supportedLocales: const [Locale('zh', 'CN')],
+            localizationsDelegates: const [
+              MaofanLocalizationsDelegate(),
+              GlobalWidgetsLocalizations.delegate,
+            ],
+            builder: (context, child) {
+              final size = MediaQuery.sizeOf(context);
+              return ui.ViewScope(
+                size: size,
+                isMobile: size.width < 700,
+                child: child!,
+              );
+            },
+            home: ConnectionsPage(store: store),
+          ),
+        );
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+        final connectionsSearch = find.byTooltip('搜索连接');
+        expect(connectionsSearch, findsOneWidget);
+        expect(
+          find.ancestor(of: connectionsSearch, matching: find.byType(ui.GooSurface)),
+          findsNothing,
+        );
+        expect(find.byType(ui.SearchField), findsNothing);
+        await tester.tap(connectionsSearch);
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+        expect(find.byType(ui.SearchField), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pump(const Duration(seconds: 5));
       },
     );
   });

@@ -8,12 +8,14 @@ class PrefsStore {
   PrefsStore.inMemory() : _nativeAvailable = false;
 
   static const _channel = MethodChannel('maofan_router/prefs');
-  static const fallbackVersionName = '1.5.8';
-  static const fallbackBuildNumber = 14;
+  static const fallbackVersionName = '1.6.2';
+  static const fallbackBuildNumber = 20;
 
   final Map<String, Object?> _cache = {};
   final Map<String, String> _secrets = {};
   bool _nativeAvailable;
+
+  bool get isNativeAvailable => _nativeAvailable;
 
   Future<void> init() async {
     if (!_nativeAvailable) return;
@@ -184,6 +186,17 @@ class PrefsStore {
         'fileName': fileName,
         'mimeType': mimeType,
       });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> openUrl(String url) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty || !_nativeAvailable) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('openUrl', {'url': trimmed});
       return ok ?? false;
     } catch (_) {
       return false;

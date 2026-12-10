@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'app_logger.dart';
 import 'demo_router_backend.dart';
 import 'format_utils.dart';
 import 'json_offload.dart';
@@ -143,18 +144,32 @@ class UbusClient {
   static const maofanRequiredMessage =
       '该路由器未安装 MaoFan 插件，MyWRT 仅支持已安装 MaoFan 的 OpenWrt 路由器';
 
+  /// Returns whether [code] indicates a missing uBus object or method
+  /// (`ubus` status 3/4 or JSON-RPC `-32000` Object not found / `-32601` Method not found).
+  static bool isMissingObjectCode(int? code) =>
+      code == 4 || code == 3 || code == -32000 || code == -32601;
+
+  static String _formatErrorCodeSuffix(int? code) {
+    if (code == null) return '';
+    return code < 0 ? ' ($code)' : ' (ubus $code)';
+  }
+
   /// Verifies that the connected router exposes the required `maofan` ubus
   /// backend object and returns a non-empty valid snapshot payload.
-  /// Throws [UbusException] (code 4) when MaoFan is absent.
+  /// Throws [UbusException] when MaoFan is absent, preserving the error code.
   Future<void> verifyMaoFanInstalled() async {
     try {
       final data = await call('maofan', 'snapshot', {'history': false});
       if (!SnapshotResponse.isValidPayload(data)) {
-        throw const UbusException(maofanRequiredMessage, code: 4);
+        throw const UbusException('$maofanRequiredMessage (ubus 4)', code: 4);
       }
     } on UbusException catch (e) {
-      if (e.code == 4 || e.code == 3) {
-        throw const UbusException(maofanRequiredMessage, code: 4);
+      if (isMissingObjectCode(e.code)) {
+        final code = e.code ?? 4;
+        throw UbusException(
+          '$maofanRequiredMessage${_formatErrorCodeSuffix(code)}',
+          code: code,
+        );
       }
       rethrow;
     }
@@ -271,6 +286,10 @@ class UbusClient {
           .join()
           .timeout(const Duration(seconds: 15));
       if (response.statusCode >= 400) {
+        AppLogger.instance.error(
+          'uBus',
+          'HTTP ${response.statusCode} on $_baseUrl/ubus',
+        );
         throw UbusException(
           '路由器 HTTP 响应异常 (${response.statusCode})',
           code: response.statusCode,
@@ -281,8 +300,10 @@ class UbusClient {
       try {
         request?.abort();
       } catch (_) {}
+      AppLogger.instance.warn('uBus', '请求超时：$_baseUrl/ubus');
       throw const UbusException('连接路由器超时，请检查局域网连接与地址');
     } on HandshakeException catch (e) {
+      AppLogger.instance.error('uBus', 'HTTPS 握手失败', e);
       if (_tlsPolicy.lastMismatchSha256 != null) {
         throw const UbusException(
           'HTTPS 证书指纹已变更，可能存在中间人风险。如确为路由器更换证书，请在编辑路由器中重置受信任指纹后重试。',
@@ -290,8 +311,13 @@ class UbusClient {
       }
       throw UbusException('HTTPS 握手失败：${e.message}');
     } on SocketException catch (e) {
+      AppLogger.instance.warn(
+        'uBus',
+        'Socket 异常：${e.osError?.message ?? e.message}',
+      );
       throw UbusException('无法连接路由器：${e.osError?.message ?? e.message}');
     } on HttpException catch (e) {
+      AppLogger.instance.warn('uBus', 'HTTP 协议异常：${e.message}');
       throw UbusException('网络协议异常：${e.message}');
     }
   }
@@ -322,14 +348,17 @@ class UbusClient {
       final code = asInt(err['code']);
       final msg = asStr(err['message']) ?? 'RPC 调用失败';
       final isAuth = code == -32002;
+      final label = _jsonRpcErrorLabel(code, msg, object, method);
+      AppLogger.instance.warn('uBus', 'JSON-RPC $object.$method -> $label');
       throw UbusException(
-        isAuth ? '登录会话已失效，请重新验证' : '$msg ($code)',
+        label,
         code: code,
         authError: isAuth,
       );
     }
     final result = asList(map['result']);
     if (result.isEmpty) {
+      AppLogger.instance.warn('uBus', '空结果：$object.$method');
       throw const UbusException('路由器未返回有效结果');
     }
     final status = asInt(result[0]) ?? -1;
@@ -338,8 +367,10 @@ class UbusClient {
       // (including on `file`). Mark authError so `call()` verifies/renews the
       // session once (comparing SID) before treating a repeated denial as ACL.
       final isAuthOrAcl = status == 6;
+      final label = _ubusStatusLabel(status, object, method);
+      AppLogger.instance.warn('uBus', 'Status $status $object.$method -> $label');
       throw UbusException(
-        _ubusStatusLabel(status, object, method),
+        label,
         code: status,
         authError: isAuthOrAcl,
         accessDenied: false,
@@ -351,19 +382,45 @@ class UbusClient {
     return const {};
   }
 
+  static String _jsonRpcErrorLabel(
+    int? code,
+    String rawMsg,
+    String obj,
+    String method,
+  ) {
+    final trimmed = rawMsg.trim();
+    return switch (code) {
+      -32000 =>
+        trimmed.isEmpty || trimmed.toLowerCase() == 'object not found'
+            ? '未找到接口对象 $obj (-32000)'
+            : '接口调用失败：$trimmed ($obj.$method, -32000)',
+      -32001 => '无效的 RPC 命令 ($obj.$method, -32001)',
+      -32002 => '登录会话已失效，请重新验证 (-32002)',
+      -32003 => 'RPC 参数无效 ($obj.$method, -32003)',
+      -32600 => 'JSON-RPC 请求格式无效 (-32600)',
+      -32601 => '路由器不支持方法 $obj.$method (-32601)',
+      -32602 => 'RPC 请求参数无效 ($obj.$method, -32602)',
+      -32603 => '路由器 uBus 内部错误 ($obj.$method, -32603)',
+      -32700 => '路由器解析请求数据失败 (-32700)',
+      _ => code != null ? '$rawMsg ($code)' : rawMsg,
+    };
+  }
+
   static String _ubusStatusLabel(int status, String obj, String method) {
     return switch (status) {
-      1 => '无效的 RPC 命令 ($obj.$method)',
-      2 => '参数格式无效 ($obj.$method)',
-      3 => '路由器不支持方法 $obj.$method',
+      1 => '无效的 RPC 命令 ($obj.$method, ubus $status)',
+      2 => '参数格式无效 ($obj.$method, ubus $status)',
+      3 => '路由器不支持方法 $obj.$method (ubus $status)',
       4 => obj == 'uci'
-          ? 'UCI 配置项不存在 ($obj.$method)'
-          : (obj == 'file' ? '目标文件不存在 ($obj.$method)' : '未找到接口对象 $obj'),
-      5 => '路由器未返回目标数据 ($obj.$method)',
+          ? 'UCI 配置项不存在 ($obj.$method, ubus $status)'
+          : (obj == 'file'
+                ? '目标文件不存在 ($obj.$method, ubus $status)'
+                : '未找到接口对象 $obj (ubus $status)'),
+      5 => '路由器未返回目标数据 ($obj.$method, ubus $status)',
       6 => obj == 'file'
-          ? 'rpcd 未授权直接访问该文件路径 ($obj.$method)'
-          : '访问权限不足或会话已过期 ($obj.$method)',
-      7 => '路由器执行超时 ($obj.$method)',
+          ? 'rpcd 未授权直接访问该文件路径 ($obj.$method, ubus $status)'
+          : '访问权限不足或会话已过期 ($obj.$method, ubus $status)',
+      7 => '路由器执行超时 ($obj.$method, ubus $status)',
       _ => 'ubus 返回错误码 $status ($obj.$method)',
     };
   }
@@ -521,10 +578,11 @@ class UbusClient {
           if (retryErr.code == -32002 || retryErr.code == 6) {
             final sshRes = await _trySshFallbackForUbus(object, method, params);
             if (sshRes != null) return sshRes;
+            final codeTag = _formatErrorCodeSuffix(retryErr.code);
             throw UbusException(
               object == 'file'
-                  ? 'rpcd 未授权直接访问该文件路径 ($object.$method)'
-                  : '路由器 rpcd 未授权执行 $object.$method（请确认路由器 SSH 密码或私钥已配置）',
+                  ? 'rpcd 未授权直接访问该文件路径 ($object.$method)$codeTag'
+                  : '路由器 rpcd 未授权执行 $object.$method（请确认路由器 SSH 密码或私钥已配置）$codeTag',
               code: retryErr.code,
               authError: false,
               accessDenied: true,
@@ -889,7 +947,7 @@ class UbusClient {
     try {
       final data = await call('maofan', 'snapshot', {'history': includeHistory});
       if (!SnapshotResponse.isValidPayload(data)) {
-        throw const UbusException(maofanRequiredMessage, code: 4);
+        throw const UbusException('$maofanRequiredMessage (ubus 4)', code: 4);
       }
       final snap = SnapshotResponse.fromJson(data);
       if (snap.radios.any((r) => isMldWirelessDevice(r.device))) {
@@ -897,11 +955,144 @@ class UbusClient {
       }
       return (snapshot: snap, raw: data);
     } on UbusException catch (e) {
-      if (e.code == 4 || e.code == 3) {
-        throw const UbusException(maofanRequiredMessage, code: 4);
+      if (isMissingObjectCode(e.code)) {
+        final code = e.code ?? 4;
+        throw UbusException(
+          '$maofanRequiredMessage${_formatErrorCodeSuffix(code)}',
+          code: code,
+        );
       }
       rethrow;
     }
+  }
+
+  /// Builds a lightweight OpenWrt fallback snapshot from standard built-in uBus
+  /// services (`system.board`, `system.info`, `network.interface.dump`,
+  /// `network.wireless.status`) so routers without MaoFan can still connect
+  /// while showing the persistent MaoFan install prompt banner.
+  Future<({SnapshotResponse snapshot, Map<String, dynamic> raw})>
+  fetchOpenWrtFallbackSnapshot() async {
+    Map<String, dynamic> board = const {};
+    Map<String, dynamic> info = const {};
+    Map<String, dynamic> ifaceDump = const {};
+    Map<String, dynamic> wifiStatus = const {};
+
+    await Future.wait<void>([
+      call('system', 'board').then((v) => board = v).catchError((_) => const <String, dynamic>{}),
+      call('system', 'info').then((v) => info = v).catchError((_) => const <String, dynamic>{}),
+      call('network.interface', 'dump').then((v) => ifaceDump = v).catchError((_) => const <String, dynamic>{}),
+      call('network.wireless', 'status').then((v) => wifiStatus = v).catchError((_) => const <String, dynamic>{}),
+    ]);
+
+    final releaseMap = asMap(board['release']);
+    final model = asStr(board['model']) ??
+        asStr(board['board_name']) ??
+        asStr(board['hostname']) ??
+        'OpenWrt Router';
+    final releaseDesc = asStr(releaseMap['description']) ??
+        asStr(releaseMap['version']) ??
+        'OpenWrt';
+    final uptime = asInt(info['uptime']) ?? 0;
+    final memMap = asMap(info['memory']);
+
+    final wans = <Map<String, dynamic>>[];
+    for (final rawIface in asList(ifaceDump['interface'])) {
+      final m = asMap(rawIface);
+      final name = asStr(m['interface']) ?? '';
+      if (name.isEmpty || name == 'loopback' || name == 'lan') continue;
+      if (!name.toLowerCase().contains('wan') &&
+          asStr(m['proto']) != 'pppoe' &&
+          asStr(m['proto']) != 'dhcp') {
+        continue;
+      }
+      final ipv4List = asList(m['ipv4-address']);
+      final firstIp = ipv4List.isNotEmpty
+          ? asStr(asMap(ipv4List.first)['address'])
+          : null;
+      final routes = asList(m['route']);
+      String? gw;
+      for (final r in routes) {
+        final rm = asMap(r);
+        if (asStr(rm['target']) == '0.0.0.0') {
+          gw = asStr(rm['nexthop']);
+          break;
+        }
+      }
+      wans.add({
+        'name': name,
+        'label': name.toUpperCase(),
+        'role': 'wan',
+        'up': asBool(m['up']),
+        'device': asStr(m['l3_device']) ?? asStr(m['device']) ?? name,
+        'proto': asStr(m['proto']) ?? '',
+        'uptime': asInt(m['uptime']) ?? 0,
+        'ip': ?firstIp,
+        'gateway': ?gw,
+        'dns': asList(m['dns-server']).map((e) => e.toString()).toList(),
+      });
+    }
+
+    final primaryWan = wans.isNotEmpty
+        ? wans.firstWhere(
+            (w) => w['up'] == true,
+            orElse: () => wans.first,
+          )
+        : <String, dynamic>{
+            'name': 'wan',
+            'role': 'wan',
+            'up': false,
+          };
+
+    final radios = <Map<String, dynamic>>[];
+    wifiStatus.forEach((radioName, radioVal) {
+      final rm = asMap(radioVal);
+      final cfg = asMap(rm['config']);
+      final bandRaw = (asStr(cfg['band']) ?? '').toLowerCase();
+      final band = bandRaw.contains('6')
+          ? '6 GHz'
+          : (bandRaw.contains('5') ? '5 GHz' : '2.4 GHz');
+      final channel = asInt(cfg['channel']);
+      final htmode = asStr(cfg['htmode']);
+      for (final rawIf in asList(rm['interfaces'])) {
+        final im = asMap(rawIf);
+        final icfg = asMap(im['config']);
+        final ssid = asStr(icfg['ssid']) ?? '';
+        if (ssid.isEmpty) continue;
+        radios.add({
+          'device': asStr(im['ifname']) ?? radioName,
+          'ssid': ssid,
+          'band': band,
+          'channel': ?channel,
+          'htmode': ?htmode,
+          'encryption': asStr(icfg['encryption']) ?? 'none',
+          'clients': 0,
+        });
+      }
+    });
+
+    final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final raw = <String, dynamic>{
+      'time': nowSec,
+      'uptime': uptime,
+      'board': {
+        'model': model,
+        'hostname': asStr(board['hostname']) ?? model,
+        'release': releaseDesc,
+      },
+      'wan': primaryWan,
+      'wans': wans,
+      'memory': memMap.isNotEmpty
+          ? memMap
+          : const {'total': 0, 'free': 0, 'available': 0},
+      'radios': radios,
+      'clients': const <dynamic>[],
+      'offline_clients': const <dynamic>[],
+      'ports': const <dynamic>[],
+      'usb_ports': const <dynamic>[],
+      'connections': const {'count': 0, 'max': 0},
+      'update': const {'enabled': false, 'version': ''},
+    };
+    return (snapshot: SnapshotResponse.fromJson(raw), raw: raw);
   }
 
   /// Starts MaoFan 1.2.0+ background online upgrade (`maofan.upgrade_start`).

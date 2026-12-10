@@ -9,6 +9,7 @@ import '../data/models.dart';
 import '../data/router_store.dart';
 import '../ui/app_icons.dart';
 import '../ui/dashboard_chrome.dart';
+import 'openclash/flclash_components.dart';
 
 /// Secondary page for live conntrack inspection (entered via Dashboard zoom or
 /// Client detail). Uses lazy SliverPrismList + FloatingFootBar + ContextMenuRegion.
@@ -23,7 +24,9 @@ class ConnectionsPage extends StatefulWidget {
 }
 
 class _ConnectionsPageState extends State<ConnectionsPage> {
+  late final ValueNotifier<bool> _searchVisible;
   late final TextEditingController _searchCtrl;
+  late final Listenable _barListenable;
 
   @override
   void initState() {
@@ -34,7 +37,13 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
       widget.store.connFilterState = 'all';
       widget.store.connFilterQuery = '';
     }
+    _searchVisible = ValueNotifier(widget.store.connFilterQuery.isNotEmpty);
     _searchCtrl = TextEditingController(text: widget.store.connFilterQuery);
+    _searchCtrl.addListener(_onSearchTextChanged);
+    _barListenable = Listenable.merge([
+      widget.store.connectionsRevision,
+      _searchVisible,
+    ]);
     // Defer initial poll slightly so the OpenContainer zoom animation finishes at 120fps.
     Future<void>.delayed(const Duration(milliseconds: 220), () {
       if (mounted) widget.store.setConnectionsTabActive(true);
@@ -43,10 +52,38 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
 
   @override
   void dispose() {
+    _searchCtrl.removeListener(_onSearchTextChanged);
     widget.store.setConnectionsTabActive(false);
     Future.microtask(widget.store.trimConnectionsMemory);
+    _searchVisible.dispose();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _onSearchTextChanged() {
+    final nextQ = _searchVisible.value ? _searchCtrl.text : '';
+    if (nextQ != widget.store.connFilterQuery) {
+      widget.store.updateConnectionFilters(q: nextQ);
+    }
+  }
+
+  void _closeSearch() {
+    if (_searchVisible.value) {
+      _searchVisible.value = false;
+      _searchCtrl.clear();
+      widget.store.updateConnectionFilters(q: '');
+    }
+    dismissKeyboardFocus();
+  }
+
+  void _toggleSearch() {
+    final next = !_searchVisible.value;
+    _searchVisible.value = next;
+    if (!next) {
+      _searchCtrl.clear();
+      widget.store.updateConnectionFilters(q: '');
+      dismissKeyboardFocus();
+    }
   }
 
   List<ui.PopupMenuItem> _buildMenuItems() {
@@ -89,6 +126,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
         glyph: AppIcons.reset,
         section: const ui.PopupMenuSection(),
         onPressed: () {
+          _searchVisible.value = false;
           _searchCtrl.clear();
           store.updateConnectionFilters(
             ip: '',
@@ -104,12 +142,26 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
+    final cs = context.colorScheme;
     return ui.PrismScaffold(
-      bar: RouterScaffoldBar(
+      backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
+      bar: FlClashSearchScaffoldBar(
         showBack: true,
         title: const Text('实时连接'),
-        listenable: store.connectionsRevision,
+        searchOpen: _searchVisible,
+        searchController: _searchCtrl,
+        searchHint: '搜索 IP / 端口 / 设备 / 服务…',
+        onCloseSearch: _closeSearch,
+        listenable: _barListenable,
         loading: store.busyNotifier,
+        standaloneActions: [
+          GlassCircleButton(
+            tooltip: '搜索连接',
+            onPressed: _toggleSearch,
+            icon: const ui.GlyphIcon(ui.Glyphs.search, size: 20),
+          ),
+        ],
         pillActionsBuilder: (_) => [
           ui.IconButton(
             tooltip: store.connectionsPaused ? '继续刷新' : '暂停刷新',
@@ -126,7 +178,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                 unawaited(store.refreshConnections(showIndicator: true)),
           ),
         ],
-        menuItemsBuilder: _buildMenuItems,
+        menuBuilder: (_) => _buildMenuItems,
       ),
       body: ListenableBuilder(
         listenable: store.connectionsRevision,
@@ -266,13 +318,6 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                                 ),
                               ),
                           ],
-                        ),
-                        ui.SearchField(
-                          controller: _searchCtrl,
-                          hintText: '搜索 IP / 端口 / 设备 / 服务',
-                          fill: ui.SurfaceLevel.block.colorOf(cs),
-                          onChanged: (v) =>
-                              store.updateConnectionFilters(q: v),
                         ),
                         if ((data?.devices ?? const []).isNotEmpty)
                           SingleChildScrollView(
@@ -476,10 +521,16 @@ class _ConnectionRow extends StatelessWidget {
                       : cs.onSurfaceVariant,
                 ),
                 if (entry.service != null)
-                  ui.TonalChip(
-                    label: entry.service!,
-                    color: ui.SurfaceLevel.block.colorOf(cs),
-                    foregroundColor: cs.onSurface,
+                  Flexible(
+                    flex: 0,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 112),
+                      child: StatusPill(
+                        label: entry.service!,
+                        tone: StatusTone.muted,
+                        compact: true,
+                      ),
+                    ),
                   ),
                 Expanded(
                   child: Text(
@@ -492,7 +543,11 @@ class _ConnectionRow extends StatelessWidget {
                     ),
                   ),
                 ),
-                StatusPill(label: entry.state, tone: stateTone),
+                StatusPill(
+                  label: entry.state,
+                  tone: stateTone,
+                  compact: true,
+                ),
               ],
             ),
             Row(

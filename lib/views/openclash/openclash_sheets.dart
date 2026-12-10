@@ -1819,6 +1819,7 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
         title: const Text('OpenClash 设置'),
@@ -2358,12 +2359,14 @@ class FlClashFilterPill extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.badge,
+    this.leading,
   });
 
   final String label;
   final bool selected;
   final VoidCallback onTap;
   final String? badge;
+  final Widget? leading;
 
   @override
   Widget build(BuildContext context) {
@@ -2381,6 +2384,7 @@ class FlClashFilterPill extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             spacing: 6,
             children: [
+              ?leading,
               Text(
                 label,
                 maxLines: 1,

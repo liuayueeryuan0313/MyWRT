@@ -8,6 +8,9 @@ import 'package:prism_ui/prism_ui.dart' as ui;
 
 import '../data/router_store.dart';
 import 'app_icons.dart';
+import 'error_code_dialog.dart';
+
+export 'error_code_dialog.dart';
 
 /// Exact FlClash dashboard corner scale.
 abstract final class DashboardCorner {
@@ -427,6 +430,7 @@ class _BarRefreshIconButtonState extends State<BarRefreshIconButton>
     vsync: this,
     duration: const Duration(milliseconds: 850),
   );
+  bool _repeating = false;
 
   @override
   void initState() {
@@ -446,16 +450,27 @@ class _BarRefreshIconButtonState extends State<BarRefreshIconButton>
   }
 
   void _syncSpin() {
+    if (!mounted) return;
     if (widget.busy.value) {
-      if (!_spin.isAnimating) _spin.repeat();
-    } else {
-      if (_spin.isAnimating) {
-        _spin.animateTo(1.0, duration: const Duration(milliseconds: 220)).then(
-          (_) {
-            if (mounted && !widget.busy.value) _spin.value = 0;
-          },
-        );
+      if (!_repeating) {
+        _repeating = true;
+        _spin.repeat();
       }
+    } else if (_repeating) {
+      _repeating = false;
+      final remaining = (1.0 - _spin.value).clamp(0.05, 1.0);
+      final finishMs = (remaining * 420).round().clamp(120, 420);
+      _spin
+          .animateTo(
+            1.0,
+            duration: Duration(milliseconds: finishMs),
+            curve: Curves.easeOutCubic,
+          )
+          .then((_) {
+            if (mounted && !widget.busy.value && !_repeating) {
+              _spin.value = 0;
+            }
+          });
     }
   }
 
@@ -471,10 +486,10 @@ class _BarRefreshIconButtonState extends State<BarRefreshIconButton>
     return ui.IconButton(
       tooltip: widget.tooltip,
       onPressed: () {
-        if (!_spin.isAnimating) {
+        widget.onPressed();
+        if (mounted && !widget.busy.value && !_repeating && !_spin.isAnimating) {
           _spin.forward(from: 0);
         }
-        widget.onPressed();
       },
       icon: RotationTransition(
         turns: _spin,
@@ -527,6 +542,7 @@ class GlassBarActions extends StatelessWidget {
     this.fuseMenuInPill = false,
     this.accentAction,
     this.extraActions = const [],
+    this.standaloneActions = const [],
     this.size = ui.TonalButtonSize.bar,
     this.rightPadding = 14,
   });
@@ -538,6 +554,7 @@ class GlassBarActions extends StatelessWidget {
   final bool fuseMenuInPill;
   final Widget? accentAction;
   final List<Widget> extraActions;
+  final List<Widget> standaloneActions;
   final ui.TonalButtonSize size;
   final double rightPadding;
 
@@ -574,7 +591,9 @@ class GlassBarActions extends StatelessWidget {
       ];
     }
 
-    if (gooChildren.isEmpty && accentAction == null) {
+    if (gooChildren.isEmpty &&
+        standaloneActions.isEmpty &&
+        accentAction == null) {
       return const SizedBox.shrink();
     }
 
@@ -587,6 +606,7 @@ class GlassBarActions extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           spacing: 8,
           children: [
+            ...standaloneActions,
             if (gooChildren.isNotEmpty)
               ui.GooSurface(
                 glass: glass ? ui.LiquidGlassStyle.regular(cs) : null,
@@ -628,6 +648,7 @@ class RouterScaffoldBar extends StatelessWidget implements PreferredSizeWidget {
     this.loading,
     this.listenable,
     this.showBack = false,
+    this.backgroundColor,
   }) : assert(title != null || titleBuilder != null);
 
   final Widget? title;
@@ -644,6 +665,7 @@ class RouterScaffoldBar extends StatelessWidget implements PreferredSizeWidget {
   final ValueListenable<bool>? loading;
   final Listenable? listenable;
   final bool showBack;
+  final Color? backgroundColor;
 
   static final _idleLoading = ValueNotifier<bool>(false);
   static final _idleListenable = Listenable.merge(const []);
@@ -654,10 +676,16 @@ class RouterScaffoldBar extends StatelessWidget implements PreferredSizeWidget {
   @override
   Widget build(BuildContext context) {
     final compact = ui.ScaffoldSurface.of(context).isCompact;
+    final cs = context.colorScheme;
     return ui.ScaffoldBar(
       isCompact: compact,
       listenable: listenable ?? _idleListenable,
-      loading: loading ?? _idleLoading,
+      // Horizontal top loading strip disabled: loading progress is indicated by
+      // spinning the top-right BarRefreshIconButton icon instead.
+      loading: _idleLoading,
+      backgroundColor: compact
+          ? null
+          : (backgroundColor ?? TopThemeGradient.headerScrimColor(cs)),
       builder: (context) {
         final effectiveLeading =
             leading ??
@@ -784,7 +812,7 @@ class FlClashSheetScaffold extends StatelessWidget {
     final sheetBar = ui.ScaffoldBar(
       isCompact: true,
       listenable: listenable ?? _idleListenable,
-      loading: loading ?? _idleLoading,
+      loading: _idleLoading,
       builder: (context) => ui.AppBar(
         centerTitle: true,
         toolbarHeight: ui.sheetToolbarHeight,
@@ -940,8 +968,12 @@ void showToast(
   BuildContext context,
   String message, {
   ui.BannerLevel level = ui.BannerLevel.info,
+  bool showErrorHint = true,
 }) {
   ui.BannerHost.maybeOf(context)?.show(message, level: level);
+  if (showErrorHint && level == ui.BannerLevel.error) {
+    maybeShowErrorCodeDialog(context, message: message);
+  }
 }
 
 void showActionToast(BuildContext context, ActionResult res) {
@@ -1096,5 +1128,341 @@ class DashboardSkeletonList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return const Center(child: ui.ActivityIndicator.page());
+  }
+}
+
+/// Top-edge ambient theme gradient fading progressively lighter downward from
+/// the very top of the screen (y = 0, behind status bar & floating bar),
+/// automatically adapting to the active seed color and light/dark/OLED mode.
+class TopThemeGradient extends StatelessWidget {
+  const TopThemeGradient({super.key, this.height = 240});
+
+  final double height;
+
+  /// Top-most opacity of the seed tint at y = 0.
+  static double topAlphaFor(ui.ColorScheme cs) =>
+      cs.brightness == Brightness.dark ? 0.36 : 0.25;
+
+  /// Exact composited color at y = 0, used by [ui.FloatingHeader] so the
+  /// translucent header scrim blends seamlessly with [TopThemeGradient].
+  static Color headerScrimColor(ui.ColorScheme cs) {
+    final pageBg = ui.SurfaceLevel.page.colorOf(cs);
+    return Color.alphaBlend(
+      cs.primary.withValues(alpha: topAlphaFor(cs)),
+      pageBg,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    final dark = cs.brightness == Brightness.dark;
+    final topInset = MediaQuery.paddingOf(context).top;
+    final tint = cs.primary;
+    final colors = dark
+        ? <Color>[
+            tint.withValues(alpha: 0.36),
+            tint.withValues(alpha: 0.24),
+            tint.withValues(alpha: 0.11),
+            tint.withValues(alpha: 0.03),
+            tint.withValues(alpha: 0.0),
+          ]
+        : <Color>[
+            tint.withValues(alpha: 0.25),
+            tint.withValues(alpha: 0.16),
+            tint.withValues(alpha: 0.075),
+            tint.withValues(alpha: 0.02),
+            tint.withValues(alpha: 0.0),
+          ];
+
+    return IgnorePointer(
+      child: SizedBox(
+        height: topInset + height,
+        width: double.infinity,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.26, 0.56, 0.82, 1.0],
+              colors: colors,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Wraps a full-page body with [TopThemeGradient] anchored behind it at the top.
+class ThemeGradientBackground extends StatelessWidget {
+  const ThemeGradientBackground({
+    super.key,
+    required this.child,
+    this.gradientHeight = 240,
+  });
+
+  final Widget child;
+  final double gradientHeight;
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          child: TopThemeGradient(height: gradientHeight),
+        ),
+        child,
+      ],
+    );
+  }
+}
+
+/// Toggles the dock after a vertical drag has travelled far enough. Scroll
+/// corrections, programmatic jumps and ballistic motion do not change it.
+class DockScrollCollapseController extends ValueNotifier<bool> {
+  DockScrollCollapseController() : super(false);
+
+  static const double _triggerDistance = 16.0;
+  double _accumulatedDelta = 0.0;
+
+  void expand() {
+    _accumulatedDelta = 0.0;
+    if (value) value = false;
+  }
+
+  bool handleScrollNotification(ScrollNotification notification) {
+    final metrics = notification.metrics;
+    if (metrics.axisDirection != AxisDirection.down) return false;
+    if (notification is ScrollStartNotification) _accumulatedDelta = 0;
+    if (notification is! ScrollUpdateNotification ||
+        notification.dragDetails == null) {
+      return false;
+    }
+    final reportedDelta = notification.scrollDelta ?? 0;
+    final delta =
+        metrics.pixels.clamp(metrics.minScrollExtent, metrics.maxScrollExtent) -
+        (metrics.pixels - reportedDelta).clamp(
+          metrics.minScrollExtent,
+          metrics.maxScrollExtent,
+        );
+    if (delta == 0) return false;
+    if (delta < 0 && metrics.extentBefore <= 8) {
+      expand();
+      return false;
+    }
+    final shouldCollapse = delta > 0;
+    if (shouldCollapse == value) {
+      _accumulatedDelta = 0;
+      return false;
+    }
+    _accumulatedDelta += delta.abs();
+    if (_accumulatedDelta >= _triggerDistance) {
+      _accumulatedDelta = 0;
+      value = shouldCollapse;
+    }
+    return false;
+  }
+}
+
+/// Persistent red top banner shown whenever the connected OpenWrt router does
+/// not have MaoFan (`luci-theme-maofan`) installed, with one-tap command copy.
+class MaofanMissingBanner extends StatelessWidget {
+  const MaofanMissingBanner({
+    super.key,
+    required this.installCommand,
+    this.directCommand,
+  });
+
+  final String installCommand;
+  final String? directCommand;
+
+  Future<void> _showInstallCommandDialog(BuildContext context) {
+    final cs = context.colorScheme;
+    return ui.showFloatingDialog<void>(
+      context: context,
+      child: ui.AlertDialog(
+        title: '路由器未安装 MaoFan',
+        actions: [
+          ui.TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('关闭'),
+          ),
+          ui.TextButton(
+            onPressed: () async {
+              await copyWithToast(context, 'MaoFan 安装命令', installCommand);
+              if (context.mounted) Navigator.of(context).pop();
+            },
+            child: const Text('复制安装命令'),
+          ),
+        ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 10,
+          children: [
+            Text(
+              '当前路由器未检测到 MaoFan 后端（luci-theme-maofan），流量统计、终端速率与部分状态监控需要安装 MaoFan 后才能完整使用。请在路由器 SSH 终端中执行以下命令安装：',
+              style: ui.AppTextStyle.footnote
+                  .of(context)
+                  .copyWith(color: cs.onSurfaceVariant, height: 1.45),
+            ),
+            DashboardBlock(
+              radius: 14,
+              padding: const EdgeInsets.all(10),
+              onPressed: () =>
+                  copyWithToast(context, '国内镜像安装命令', installCommand),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 4,
+                children: [
+                  Text(
+                    '国内镜像推荐命令（点击复制）',
+                    style: ui.AppTextStyle.caption2
+                        .of(context, emphasized: true)
+                        .copyWith(color: cs.primary),
+                  ),
+                  Text(
+                    installCommand,
+                    style: ui.AppTextStyle.caption2
+                        .of(context)
+                        .copyWith(fontFamily: 'monospace', height: 1.35),
+                  ),
+                ],
+              ),
+            ),
+            if (directCommand != null &&
+                directCommand!.isNotEmpty &&
+                directCommand != installCommand)
+              DashboardBlock(
+                radius: 14,
+                padding: const EdgeInsets.all(10),
+                onPressed: () =>
+                    copyWithToast(context, 'GitHub 直连命令', directCommand!),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 4,
+                  children: [
+                    Text(
+                      'GitHub 直连命令（点击复制）',
+                      style: ui.AppTextStyle.caption2
+                          .of(context, emphasized: true)
+                          .copyWith(color: cs.onSurfaceVariant),
+                    ),
+                    Text(
+                      directCommand!,
+                      style: ui.AppTextStyle.caption2
+                          .of(context)
+                          .copyWith(fontFamily: 'monospace', height: 1.35),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = context.colorScheme;
+    final dark = cs.brightness == Brightness.dark;
+    final bannerBg = dark
+        ? const Color(0xFFB42318)
+        : const Color(0xFFD92D20);
+    const bannerFg = Color(0xFFFFFFFF);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+      child: ui.PressSurface(
+        fill: bannerBg,
+        shape: ui.AppShape.all(18),
+        inkColor: bannerFg,
+        onPressed: () => _showInstallCommandDialog(context),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+          child: Row(
+            spacing: 10,
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                decoration: ShapeDecoration(
+                  color: bannerFg.withValues(alpha: 0.18),
+                  shape: ui.AppShape.all(10),
+                ),
+                alignment: Alignment.center,
+                child: const ui.GlyphIcon(
+                  AppIcons.warning,
+                  size: 16,
+                  color: bannerFg,
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 2,
+                  children: [
+                    Text(
+                      '未安装 MaoFan，请先在路由器安装',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ui.AppTextStyle.footnote
+                          .of(context, emphasized: true)
+                          .copyWith(color: bannerFg),
+                    ),
+                    Text(
+                      installCommand,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ui.AppTextStyle.caption2
+                          .of(context)
+                          .copyWith(
+                            color: bannerFg.withValues(alpha: 0.85),
+                            fontFamily: 'monospace',
+                          ),
+                    ),
+                  ],
+                ),
+              ),
+              ui.PressSurface(
+                fill: bannerFg.withValues(alpha: 0.22),
+                shape: ui.AppShape.full,
+                inkColor: bannerFg,
+                onPressed: () =>
+                    copyWithToast(context, 'MaoFan 安装命令', installCommand),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: 4,
+                    children: [
+                      const ui.GlyphIcon(
+                        ui.Glyphs.copy,
+                        size: 13,
+                        color: bannerFg,
+                      ),
+                      Text(
+                        '复制命令',
+                        style: ui.AppTextStyle.caption1
+                            .of(context, emphasized: true)
+                            .copyWith(color: bannerFg),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }

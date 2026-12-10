@@ -1,0 +1,468 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/icons/icons.dart' as ui;
+import 'package:prism_ui/prism_ui.dart' as ui;
+
+import '../data/models.dart';
+import '../data/router_store.dart';
+import 'app_icons.dart';
+import 'dashboard_chrome.dart';
+import 'qr_code.dart';
+
+/// Opens a FlClash-styled bottom sheet showing a scannable Wi-Fi quick-connect
+/// QR code with an SSID selector across all radios/interfaces on this router.
+Future<void> showWifiQrSheet(BuildContext context, RouterStore store) {
+  dismissKeyboardFocus();
+  return ui.showSnapSheet<void>(
+    context,
+    builder: (_, _) => _WifiQrSheet(store: store),
+  );
+}
+
+class _WifiQrEntry {
+  const _WifiQrEntry({
+    required this.id,
+    required this.ssid,
+    required this.password,
+    required this.encryption,
+    required this.band,
+    required this.hidden,
+    required this.disabled,
+    required this.hasCredentials,
+  });
+
+  final String id;
+  final String ssid;
+  final String password;
+  final String encryption;
+  final String band;
+  final bool hidden;
+  final bool disabled;
+  final bool hasCredentials;
+}
+
+class _WifiQrSheet extends StatefulWidget {
+  const _WifiQrSheet({required this.store});
+
+  final RouterStore store;
+
+  @override
+  State<_WifiQrSheet> createState() => _WifiQrSheetState();
+}
+
+class _WifiQrSheetState extends State<_WifiQrSheet> {
+  String? _selectedId;
+  bool _showPassword = false;
+  bool _initialFetching = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.store.wifiConfigs.isEmpty) {
+      _initialFetching = true;
+      unawaited(
+        widget.store.refreshNetwork(showIndicator: true).whenComplete(() {
+          if (mounted) setState(() => _initialFetching = false);
+        }),
+      );
+    }
+  }
+
+  List<_WifiQrEntry> _collectEntries(RouterStore store) {
+    final configs = store.resolvedWifiConfigs
+        .where((w) => w.ssid.trim().isNotEmpty)
+        .toList();
+    if (configs.isNotEmpty) {
+      // Put enabled SSIDs first so the default selected QR is an active network.
+      configs.sort((a, b) {
+        if (a.disabled != b.disabled) return a.disabled ? 1 : -1;
+        return 0;
+      });
+      final entries = <_WifiQrEntry>[];
+      final seen = <String>{};
+      for (final w in configs) {
+        final key = '${w.ssid}\x00${w.key}\x00${w.encryption}\x00${w.disabled}';
+        // Keep same-SSID dual-band networks collapsed unless credentials differ;
+        // retain distinct band label if merged.
+        if (seen.add(key)) {
+          entries.add(
+            _WifiQrEntry(
+              id: w.ifaceSection,
+              ssid: w.ssid.trim(),
+              password: w.key,
+              encryption: w.encryption,
+              band: _shortBand(w.band),
+              hidden: w.hidden,
+              disabled: w.disabled,
+              hasCredentials: true,
+            ),
+          );
+        }
+      }
+      return entries;
+    }
+
+    // Fallback to live snapshot radios if UCI wireless hasn't loaded yet.
+    final radios = store.snapshot?.radios ?? const <RadioSummary>[];
+    final fallback = <_WifiQrEntry>[];
+    final seenSsid = <String>{};
+    for (final r in radios) {
+      final ssid = r.ssid.trim();
+      if (ssid.isEmpty || !seenSsid.add(ssid)) continue;
+      fallback.add(
+        _WifiQrEntry(
+          id: 'radio_${r.device}_$ssid',
+          ssid: ssid,
+          password: '',
+          encryption: r.encryption ?? 'none',
+          band: _shortBand(r.band),
+          hidden: false,
+          disabled: false,
+          hasCredentials: false,
+        ),
+      );
+    }
+    return fallback;
+  }
+
+  static String _shortBand(String raw) {
+    final s = raw.trim().toLowerCase();
+    if (s.contains('6')) return '6G';
+    if (s.contains('5')) return '5G';
+    if (s.contains('2.4') || s.contains('2g')) return '2.4G';
+    return raw.trim();
+  }
+
+  static String _encryptionLabel(String raw) {
+    final lower = raw.trim().toLowerCase();
+    if (lower.isEmpty || lower == 'none' || lower == 'open') return '开放（无密码）';
+    if (lower.contains('sae-mixed')) return 'WPA2/WPA3 混合';
+    if (lower.contains('sae')) return 'WPA3-SAE';
+    if (lower.contains('psk-mixed')) return 'WPA/WPA2 混合';
+    if (lower.contains('psk2')) return 'WPA2-PSK';
+    if (lower.contains('psk')) return 'WPA-PSK';
+    if (lower.contains('wep')) return 'WEP';
+    return raw.toUpperCase();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final cs = context.colorScheme;
+    final listenable = Listenable.merge([
+      store.networkRevision,
+      store.snapshotRevision,
+      store.busyNotifier,
+    ]);
+
+    return ListenableBuilder(
+      listenable: listenable,
+      builder: (context, _) {
+        final entries = _collectEntries(store);
+        final active = entries.isEmpty
+            ? null
+            : entries.firstWhere(
+                (e) => e.id == _selectedId,
+                orElse: () => entries.first,
+              );
+        final ssidCounts = <String, int>{};
+        for (final e in entries) {
+          ssidCounts[e.ssid] = (ssidCounts[e.ssid] ?? 0) + 1;
+        }
+
+        return FlClashSheetScaffold(
+          title: 'Wi-Fi 快速连接',
+          pillActions: [
+            BarRefreshIconButton(
+              busy: store.busyNotifier,
+              onPressed: () =>
+                  unawaited(store.refreshNetwork(showIndicator: true)),
+            ),
+          ],
+          children: [
+            if (_initialFetching && entries.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 56),
+                child: Center(child: ui.ActivityIndicator.page()),
+              )
+            else if (active == null)
+              DashboardCard(
+                radius: 22,
+                padding: const EdgeInsets.symmetric(
+                  vertical: 34,
+                  horizontal: 20,
+                ),
+                child: Column(
+                  spacing: 10,
+                  children: [
+                    ui.GlyphIcon(
+                      AppIcons.wifi,
+                      size: 30,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    Text(
+                      '未检测到可用的 Wi-Fi SSID',
+                      style: ui.AppTextStyle.subheadline.of(
+                        context,
+                        emphasized: true,
+                      ),
+                    ),
+                    Text(
+                      '请确认路由器无线接口已启用，或点击右上角刷新重试',
+                      textAlign: TextAlign.center,
+                      style: ui.AppTextStyle.caption1
+                          .of(context)
+                          .copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              )
+            else ...[
+              // Top SSID selector across all wireless networks on this router
+              if (entries.length > 1) ...[
+                SizedBox(
+                  height: 38,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: entries.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 8),
+                    itemBuilder: (context, idx) {
+                      final item = entries[idx];
+                      final selected = item.id == active.id;
+                      final showBandSuffix =
+                          item.band.isNotEmpty &&
+                          (ssidCounts[item.ssid] ?? 0) > 1;
+                      final pillLabel = showBandSuffix
+                          ? '${item.ssid} (${item.band})'
+                          : item.ssid;
+                      return ui.PressSurface(
+                        fill: selected
+                            ? cs.primary
+                            : ui.SurfaceLevel.card.colorOf(cs),
+                        shape: ui.AppShape.full,
+                        onPressed: () {
+                          setState(() {
+                            _selectedId = item.id;
+                            _showPassword = false;
+                          });
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            spacing: 6,
+                            children: [
+                              ui.GlyphIcon(
+                                AppIcons.wifi,
+                                size: 14,
+                                color: selected
+                                    ? cs.onPrimary
+                                    : cs.onSurfaceVariant,
+                              ),
+                              Text(
+                                pillLabel,
+                                style: ui.AppTextStyle.footnote
+                                    .of(context, emphasized: selected)
+                                    .copyWith(
+                                      color: selected
+                                          ? cs.onPrimary
+                                          : cs.onSurface,
+                                    ),
+                              ),
+                              if (item.disabled)
+                                Text(
+                                  '已关',
+                                  style: ui.AppTextStyle.caption2
+                                      .of(context)
+                                      .copyWith(
+                                        color: selected
+                                            ? cs.onPrimary.withValues(alpha: 0.8)
+                                            : cs.onSurfaceVariant,
+                                      ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+
+              // Main QR Code Card
+              DashboardCard(
+                radius: 26,
+                padding: const EdgeInsets.fromLTRB(20, 22, 20, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      spacing: 8,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            active.ssid,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ui.AppTextStyle.title3.of(
+                              context,
+                              emphasized: true,
+                            ),
+                          ),
+                        ),
+                        if (active.band.isNotEmpty)
+                          StatusPill(
+                            label: active.band,
+                            tone: StatusTone.info,
+                            compact: true,
+                          ),
+                        if (active.disabled)
+                          const StatusPill(
+                            label: '已停用',
+                            tone: StatusTone.muted,
+                            compact: true,
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: const Color(0xFFFFFFFF),
+                        shape: ui.AppShape.all(22),
+                        shadows: const [
+                          BoxShadow(
+                            color: Color(0x14000000),
+                            offset: Offset(0, 6),
+                            blurRadius: 20,
+                            spreadRadius: -4,
+                          ),
+                        ],
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(10),
+                        child: ClipRSuperellipse(
+                          borderRadius: ui.AppRadius.all(14),
+                          child: QrCodeView(
+                            data: WifiQrFormatter.buildPayload(
+                              ssid: active.ssid,
+                              password: active.password,
+                              encryption: active.encryption,
+                              hidden: active.hidden,
+                            ),
+                            size: 214,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      active.hasCredentials
+                          ? '使用手机相机或系统 Wi-Fi 扫一扫快速连接'
+                          : '正在读取无线密码，若无密码信息请点击右上角刷新',
+                      textAlign: TextAlign.center,
+                      style: ui.AppTextStyle.caption1
+                          .of(context)
+                          .copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+
+              // Credentials & quick copy actions
+              SheetSectionCard(
+                children: [
+                  KeyValueRow(
+                    label: 'Wi-Fi 名称',
+                    value: active.ssid,
+                    trailing: ui.GlyphIcon(
+                      ui.Glyphs.copy,
+                      size: 15,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    onTap: () => copyWithToast(context, 'Wi-Fi 名称', active.ssid),
+                  ),
+                  const ui.Divider(height: 1),
+                  KeyValueRow(
+                    label: '加密方式',
+                    value: _encryptionLabel(active.encryption),
+                  ),
+                  const ui.Divider(height: 1),
+                  if (active.password.isEmpty)
+                    KeyValueRow(
+                      label: '连接密码',
+                      value: active.hasCredentials ? '无密码（开放网络）' : '未读取到密码',
+                    )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Row(
+                        children: [
+                          Text(
+                            '连接密码',
+                            style: ui.AppTextStyle.footnote
+                                .of(context)
+                                .copyWith(color: cs.onSurfaceVariant),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: ui.PressRegion(
+                              onTap: () => copyWithToast(
+                                context,
+                                'Wi-Fi 密码',
+                                active.password,
+                              ),
+                              child: Text(
+                                _showPassword
+                                    ? active.password
+                                    : '•' * active.password.length.clamp(8, 14),
+                                textAlign: TextAlign.end,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ui.AppTextStyle.subheadline
+                                    .of(context, emphasized: true)
+                                    .copyWith(fontFamily: 'monospace'),
+                              ),
+                            ),
+                          ),
+                          ui.IconButton(
+                            tooltip: _showPassword ? '隐藏密码' : '显示密码',
+                            onPressed: () =>
+                                setState(() => _showPassword = !_showPassword),
+                            icon: ui.GlyphIcon(
+                              _showPassword ? ui.Glyphs.eyeOff : ui.Glyphs.eye,
+                              size: 17,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          ui.IconButton(
+                            tooltip: '复制密码',
+                            onPressed: () => copyWithToast(
+                              context,
+                              'Wi-Fi 密码',
+                              active.password,
+                            ),
+                            icon: ui.GlyphIcon(
+                              ui.Glyphs.copy,
+                              size: 16,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+}

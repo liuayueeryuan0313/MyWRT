@@ -12,6 +12,7 @@ import '../../ui/dashboard_chrome.dart';
 import '../../ui/perf_utils.dart';
 import 'flclash_components.dart';
 import 'openclash_connections_tab.dart';
+import 'openclash_icon_library.dart';
 import 'openclash_logs_tab.dart';
 import 'openclash_overview_tab.dart';
 import 'openclash_proxies_tab.dart';
@@ -65,6 +66,8 @@ class _OpenClashPageState extends State<OpenClashPage>
   final ValueNotifier<bool> _rulesSearchVisible = ValueNotifier<bool>(false);
   final TextEditingController _rulesSearchCtrl = TextEditingController();
   final ValueNotifier<int> _tabNotifier = ValueNotifier<int>(0);
+  final DockScrollCollapseController _dockCollapse =
+      DockScrollCollapseController();
   late final MergedListenable _barListenable;
 
   int _selected = 0;
@@ -91,6 +94,7 @@ class _OpenClashPageState extends State<OpenClashPage>
     WidgetsBinding.instance.removeObserver(this);
     _barListenable.dispose();
     _tabNotifier.dispose();
+    _dockCollapse.dispose();
     _pageController.dispose();
     for (final s in _scrolls) {
       s.dispose();
@@ -149,6 +153,7 @@ class _OpenClashPageState extends State<OpenClashPage>
 
   void _selectTab(int idx) {
     _closeActiveSearch();
+    _dockCollapse.expand();
     if (idx == _selected) {
       final sc = _scrolls[idx];
       if (sc.hasClients && sc.offset > 0) {
@@ -176,6 +181,7 @@ class _OpenClashPageState extends State<OpenClashPage>
 
   void _onPageChanged(int idx) {
     _closeActiveSearch();
+    _dockCollapse.expand();
     if (_selected == idx) return;
     setState(() => _selected = idx);
     _tabNotifier.value = idx;
@@ -402,6 +408,13 @@ class _OpenClashPageState extends State<OpenClashPage>
           onPressed: () => showOpenClashProxyProvidersSheet(context, _ctrl),
         ),
         ui.PopupMenuItem(
+          label: _ctrl.totalLoadedIcons > 0 || _ctrl.iconReflectRules.isNotEmpty
+              ? '节点组图标库 (${_ctrl.matchedGroupIconCount}/${_ctrl.orderedGroups.length})'
+              : '节点组图标库',
+          glyph: AppIcons.palette,
+          onPressed: () => showOpenClashIconLibrarySheet(context, _ctrl),
+        ),
+        ui.PopupMenuItem(
           label: '隐藏超时代理',
           glyph: ui.Glyphs.eyeOff,
           section: const ui.PopupMenuSection(),
@@ -543,6 +556,7 @@ class _OpenClashPageState extends State<OpenClashPage>
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: FlClashSearchScaffoldBar(
         showBack: true,
         title: Text(_tabTitles[_selected]),
@@ -557,8 +571,10 @@ class _OpenClashPageState extends State<OpenClashPage>
       ),
       body: Stack(
         children: [
-          PageView(
-            controller: _pageController,
+          NotificationListener<ScrollNotification>(
+            onNotification: _dockCollapse.handleScrollNotification,
+            child: PageView(
+              controller: _pageController,
             physics: const PageScrollPhysics(
               parent: ClampingScrollPhysics(),
             ),
@@ -641,31 +657,36 @@ class _OpenClashPageState extends State<OpenClashPage>
               ),
             ],
           ),
+          ),
           Positioned(
             bottom: 0,
             left: 0,
             right: 0,
-            child: ui.NavigationDock(
-              destinations: const [
-                ui.NavigationDockDestination(
-                  glyph: AppIcons.dashboard,
-                  label: '概览',
-                ),
-                ui.NavigationDockDestination(
-                  glyph: AppIcons.globe,
-                  label: '代理',
-                ),
-                ui.NavigationDockDestination(
-                  glyph: AppIcons.connections,
-                  label: '连接',
-                ),
-                ui.NavigationDockDestination(
-                  glyph: AppIcons.rules,
-                  label: '规则',
-                ),
-              ],
-              selectedIndex: _selected,
-              onSelected: _selectTab,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _dockCollapse,
+              builder: (_, compact, _) => ui.NavigationDock(
+                compact: compact,
+                destinations: const [
+                  ui.NavigationDockDestination(
+                    glyph: AppIcons.dashboard,
+                    label: '概览',
+                  ),
+                  ui.NavigationDockDestination(
+                    glyph: AppIcons.globe,
+                    label: '代理',
+                  ),
+                  ui.NavigationDockDestination(
+                    glyph: AppIcons.connections,
+                    label: '连接',
+                  ),
+                  ui.NavigationDockDestination(
+                    glyph: AppIcons.rules,
+                    label: '规则',
+                  ),
+                ],
+                selectedIndex: _selected,
+                onSelected: _selectTab,
+              ),
             ),
           ),
         ],

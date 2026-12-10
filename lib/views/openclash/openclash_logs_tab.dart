@@ -81,6 +81,7 @@ class _OpenClashLogsPageState extends State<OpenClashLogsPage> {
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+      topBackdrop: const TopThemeGradient(),
       bar: FlClashSearchScaffoldBar(
         title: const Text('运行日志'),
         searchOpen: _searchVisible,
