@@ -9,6 +9,7 @@ import '../data/models.dart';
 import '../data/router_store.dart';
 import '../ui/app_icons.dart';
 import '../ui/dashboard_chrome.dart';
+import 'package:maofan_router/ui/language.dart';
 
 // ============================================================================
 // 1. Wireless Management (Secondary Page + Bottom Sheet for Home Card)
@@ -89,7 +90,7 @@ class _WirelessSheetRootState extends State<_WirelessSheetRoot> {
       builder: (context, _) {
         final items = store.resolvedWifiConfigs;
         return FlClashSheetScaffold(
-          title: '无线网络',
+          title: tr("无线网络"),
           loading: store.busyNotifier,
           pillActions: [
             BarRefreshIconButton(
@@ -111,7 +112,7 @@ class _WirelessSheetRootState extends State<_WirelessSheetRoot> {
                 padding: const EdgeInsets.symmetric(vertical: 28),
                 child: Center(
                   child: Text(
-                    store.networkError ?? '未检测到无线配置',
+                    store.networkError ?? tr("未检测到无线配置"),
                     style: ui.AppTextStyle.subheadline
                         .of(context)
                         .copyWith(color: cs.onSurfaceVariant),
@@ -198,7 +199,7 @@ class _WirelessPageState extends State<WirelessPage> {
       topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
-        title: const Text('无线网络'),
+        title: Text(tr("无线网络")),
         loading: store.busyNotifier,
         pillActions: [
           BarRefreshIconButton(
@@ -211,7 +212,7 @@ class _WirelessPageState extends State<WirelessPage> {
         ],
         menuItemsBuilder: () => [
           ui.PopupMenuItem(
-            label: '刷新射频与在线数',
+            label: tr("刷新射频与在线数"),
             glyph: AppIcons.refresh,
             onPressed: () {
               unawaited(store.refreshSnapshot(showIndicator: true));
@@ -234,7 +235,7 @@ class _WirelessPageState extends State<WirelessPage> {
           if (items.isEmpty) {
             return Center(
               child: Text(
-                store.networkError ?? '未检测到无线配置',
+                store.networkError ?? tr("未检测到无线配置"),
                 style: ui.AppTextStyle.subheadline
                     .of(context)
                     .copyWith(color: cs.onSurfaceVariant),
@@ -279,7 +280,7 @@ class _WifiItemCard extends StatelessWidget {
     'sae' => 'WPA3',
     'psk2' || 'psk2+ccmp' => 'WPA2',
     'psk-mixed' => 'WPA/WPA2',
-    'none' => '无加密',
+    'none' => tr("无加密"),
     _ => enc,
   };
 
@@ -289,20 +290,20 @@ class _WifiItemCard extends StatelessWidget {
     return ui.ContextMenuRegion(
       menuBuilder: (_) => [
         ui.PopupMenuItem(
-          label: '编辑配置',
+          label: tr("编辑配置"),
           glyph: AppIcons.edit,
           onPressed: onOpenEditor,
         ),
         if (item.key.isNotEmpty)
           ui.PopupMenuItem(
-            label: '复制密码',
+            label: tr("复制密码"),
             glyph: ui.Glyphs.copy,
-            onPressed: () => copyWithToast(context, 'Wi-Fi 密码', item.key),
+            onPressed: () => copyWithToast(context, tr("Wi-Fi 密码"), item.key),
           ),
         ui.PopupMenuItem(
           label: busy
-              ? '正在切换…'
-              : (item.disabled ? '启用无线' : '关闭无线'),
+              ? tr("正在切换…")
+              : (item.disabled ? tr("启用无线") : tr("关闭无线")),
           glyph: AppIcons.power,
           danger: !item.disabled,
           onPressed: busy ? () {} : () => onToggle(item.disabled),
@@ -361,7 +362,7 @@ class _WifiItemCard extends StatelessWidget {
                         ],
                       ),
                       Text(
-                        '${item.liveIfname ?? item.deviceSection} · 信道 ${item.liveChannel ?? item.channel}',
+                        tr("{0} · 信道 {1}", [item.liveIfname ?? item.deviceSection, item.liveChannel ?? item.channel]),
                         style: ui.AppTextStyle.caption1
                             .of(context)
                             .toTabular
@@ -381,7 +382,9 @@ class _WifiItemCard extends StatelessWidget {
               runSpacing: 6,
               children: [
                 StatusPill(
-                  label: '${item.liveClients} 台已连',
+                  label: item.liveClients < 0
+                      ? tr("连接数不可用")
+                      : tr("{0} 台已连", [item.liveClients]),
                   tone: item.liveClients > 0
                       ? StatusTone.success
                       : StatusTone.muted,
@@ -404,8 +407,8 @@ class _WifiItemCard extends StatelessWidget {
                     tone: StatusTone.muted,
                   ),
                 if (item.hidden)
-                  const StatusPill(
-                    label: '隐藏',
+                  StatusPill(
+                    label: tr("隐藏"),
                     tone: StatusTone.warning,
                   ),
               ],
@@ -416,17 +419,17 @@ class _WifiItemCard extends StatelessWidget {
                 if (item.key.isNotEmpty)
                   Expanded(
                     child: ui.TonalButton(
-                      label: '复制密码',
+                      label: tr("复制密码"),
                       glyph: ui.Glyphs.copy,
                       size: ui.TonalButtonSize.section,
                       onPressed: () =>
-                          copyWithToast(context, 'Wi-Fi 密码', item.key),
+                          copyWithToast(context, tr("Wi-Fi 密码"), item.key),
                     ),
                   ),
                 Expanded(
                   child: ui.FilledButton(
                     onPressed: onOpenEditor,
-                    child: const Text('配置'),
+                    child: Text(tr("配置")),
                   ),
                 ),
               ],
@@ -575,20 +578,20 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
   }
 
   String _channelSummary() {
-    if (_channel.isEmpty || _channel == 'auto') return '自动 (auto)';
+    if (_channel.isEmpty || _channel == 'auto') return tr("自动 (auto)");
     final numCh = int.tryParse(_channel);
     if (numCh != null) {
       for (final opt in _caps.channels) {
         if (opt.channel == numCh) return opt.displayLabel;
       }
     }
-    return '信道 $_channel';
+    return tr("信道 {0}", [_channel]);
   }
 
   String _txPowerSummary() {
     if (_txpower.isEmpty || _txpower == 'auto') {
       final cur = _caps.currentTxPower;
-      return cur != null ? '驱动默认 (当前 $cur dBm)' : '驱动默认 (自动)';
+      return cur != null ? tr("驱动默认 (当前 {0} dBm)", [cur]) : tr("驱动默认 (自动)");
     }
     final numDbm = int.tryParse(_txpower);
     if (numDbm != null) {
@@ -676,13 +679,13 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
 
   void _pickEncryption() {
     _openOptionPicker(
-      title: '加密方式',
+      title: tr("加密方式"),
       currentValue: _encryption,
       options: [
         for (final (code, label, _) in _encryptionModes)
           (value: code, label: label, subtitle: code),
         if (!_encryptionModes.any((e) => e.$1 == _encryption))
-          (value: _encryption, label: _encryption, subtitle: '当前配置'),
+          (value: _encryption, label: _encryption, subtitle: tr("当前配置")),
       ],
       onSelected: (v) => setState(() => _encryption = v),
     );
@@ -690,7 +693,7 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
 
   void _pickChannel() {
     final opts = <({String value, String label, String? subtitle})>[
-      (value: 'auto', label: '自动 (auto)', subtitle: '由驱动自动选择干扰最小信道'),
+      (value: 'auto', label: tr("自动 (auto)"), subtitle: tr("由驱动自动选择干扰最小信道")),
       for (final ch in _caps.channels)
         (
           value: ch.channel.toString(),
@@ -703,11 +706,11 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
           ? const [36, 40, 44, 48, 52, 56, 60, 64, 149, 153, 157, 161, 165]
           : const [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
       for (final c in fallback) {
-        opts.add((value: c.toString(), label: '信道 $c', subtitle: null));
+        opts.add((value: c.toString(), label: tr("信道 {0}", [c]), subtitle: null));
       }
     }
     _openOptionPicker(
-      title: '选择信道',
+      title: tr("选择信道"),
       currentValue: _channel,
       options: opts,
       onSelected: (v) => setState(() => _channel = v),
@@ -716,20 +719,20 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
 
   void _pickTxPower() {
     final opts = <({String value, String label, String? subtitle})>[
-      (value: '', label: '驱动默认 (自动)', subtitle: '按当前国家法规自动控制最大功率'),
+      (value: '', label: tr("驱动默认 (自动)"), subtitle: tr("按当前国家法规自动控制最大功率")),
       for (final p in _caps.txpowers)
         (
           value: p.dbm.toString(),
           label: p.displayLabel,
-          subtitle: p.active ? '当前硬件运行功率' : null,
+          subtitle: p.active ? tr("当前硬件运行功率") : null,
         ),
     ];
     if (_txpower.isNotEmpty &&
         !opts.any((o) => o.value == _txpower)) {
-      opts.add((value: _txpower, label: '$_txpower dBm', subtitle: '当前配置'));
+      opts.add((value: _txpower, label: '$_txpower dBm', subtitle: tr("当前配置")));
     }
     _openOptionPicker(
-      title: '发射功率 (硬件支持列表)',
+      title: tr("发射功率 (硬件支持列表)"),
       currentValue: _txpower,
       options: opts,
       onSelected: (v) => setState(() => _txpower = v),
@@ -739,7 +742,7 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
   void _pickCountry() {
     final src = _caps.countries.isNotEmpty ? _caps.countries : _fallbackCountries;
     _openOptionPicker(
-      title: '国家 / 地区代码',
+      title: tr("国家 / 地区代码"),
       currentValue: _country,
       options: [
         for (final c in src)
@@ -752,11 +755,11 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
   Future<void> _save() async {
     dismissKeyboardFocus();
     if (_ssidCtrl.text.trim().isEmpty) {
-      showToast(context, 'SSID 不能为空', level: ui.BannerLevel.warning);
+      showToast(context, tr("SSID 不能为空"), level: ui.BannerLevel.warning);
       return;
     }
     if (_requiresPskKey && _keyCtrl.text.length < 8) {
-      showToast(context, '密码至少 8 位', level: ui.BannerLevel.warning);
+      showToast(context, tr("密码至少 8 位"), level: ui.BannerLevel.warning);
       return;
     }
     setState(() => _saving = true);
@@ -788,7 +791,7 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
       title: widget.item.ssid,
       showBack: widget.showBack,
       accentAction: GlassCircleButton(
-        tooltip: '保存并重载',
+        tooltip: tr("保存并重载"),
         isSelected: true,
         onPressed: _saving ? null : _save,
         icon: const ui.GlyphIcon(ui.Glyphs.check, size: 19),
@@ -813,50 +816,50 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
                   SheetSectionCard(
                     children: [
                       SettingsToggleRow(
-                        label: '启用无线',
+                        label: tr("启用无线"),
                         value: !_disabled,
                         onChanged: (v) => setState(() => _disabled = !v),
                       ),
                       const ui.Divider(height: 8),
                       SettingsToggleRow(
-                        label: '隐藏 SSID',
+                        label: tr("隐藏 SSID"),
                         value: _hidden,
                         onChanged: (v) => setState(() => _hidden = v),
                       ),
                     ],
                   ),
                   const SizedBox(height: 14),
-                  const SheetFieldLabel('SSID 名称'),
+                  SheetFieldLabel(tr("SSID 名称")),
                   ui.TextField(controller: _ssidCtrl),
                   const SizedBox(height: 14),
                   // 2. Complete Encryption + Channel + TX Power + Country selectors
                   SheetSectionCard(
-                    title: _loadingCaps ? '射频与安全参数（正在读取硬件支持列表…）' : '射频与安全参数',
+                    title: _loadingCaps ? tr("射频与安全参数（正在读取硬件支持列表…）") : tr("射频与安全参数"),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
                       vertical: 4,
                     ),
                     children: [
                       _PickerRow(
-                        label: '加密方式',
+                        label: tr("加密方式"),
                         value: _encryptionLabel(_encryption),
                         onTap: _pickEncryption,
                       ),
                       const ui.Divider(height: 1),
                       _PickerRow(
-                        label: '信道',
+                        label: tr("信道"),
                         value: _channelSummary(),
                         onTap: _pickChannel,
                       ),
                       const ui.Divider(height: 1),
                       _PickerRow(
-                        label: '发射功率',
+                        label: tr("发射功率"),
                         value: _txPowerSummary(),
                         onTap: _pickTxPower,
                       ),
                       const ui.Divider(height: 1),
                       _PickerRow(
-                        label: '国家代码',
+                        label: tr("国家代码"),
                         value: _country,
                         onTap: _pickCountry,
                       ),
@@ -864,14 +867,14 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
                   ),
                   if (_requiresPskKey) ...[
                     const SizedBox(height: 14),
-                    const SheetFieldLabel('无线密码'),
+                    SheetFieldLabel(tr("无线密码")),
                     ui.SecretTextFormField(controller: _keyCtrl),
                   ],
                   const SizedBox(height: 14),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const SheetFieldLabel('频宽（仅显示硬件支持）'),
+                      SheetFieldLabel(tr("频宽（仅显示硬件支持）")),
                       if (_loadingCaps)
                         const Padding(
                           padding: EdgeInsets.only(bottom: 6),
@@ -894,7 +897,7 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
                   if (_caps.loaded && _caps.txpowers.isNotEmpty) ...[
                     const SizedBox(height: 8),
                     Text(
-                      '硬件检测：${_caps.device} · 支持 ${_caps.channels.length} 个信道 · ${_caps.txpowers.length} 档功率',
+                      tr("硬件检测：{0} · 支持 {1} 个信道 · {2} 档功率", [_caps.device, _caps.channels.length, _caps.txpowers.length]),
                       style: ui.AppTextStyle.caption2
                           .of(context)
                           .copyWith(color: cs.onSurfaceVariant),
@@ -905,7 +908,7 @@ class _WifiEditorSheetState extends State<_WifiEditorSheet> {
                     height: 48,
                     child: ui.FilledButton(
                       onPressed: _saving ? null : _save,
-                      child: Text(_saving ? '应用中…' : '保存并重载'),
+                      child: Text(_saving ? tr("应用中…") : tr("保存并重载")),
                     ),
                   ),
                 ],
@@ -1068,9 +1071,9 @@ class _InterfacesPageState extends State<InterfacesPage>
     if (action == 'down' || action == 'restart') {
       final ok = await showConfirmDialog(
         context,
-        title: '${action == 'down' ? '断开' : '重连'} ${iface.name}',
-        message: '确认对接口 ${iface.name} 执行此操作？',
-        confirmLabel: action == 'down' ? '断开' : '重连',
+        title: '${action == 'down' ? tr("断开") : tr("重连")} ${iface.name}',
+        message: tr("确认对接口 {0} 执行此操作？", [iface.name]),
+        confirmLabel: action == 'down' ? tr("断开") : tr("重连"),
         destructive: action == 'down',
       );
       if (!ok || !mounted) return;
@@ -1087,7 +1090,7 @@ class _InterfacesPageState extends State<InterfacesPage>
     if (iface.isDynamic && iface.uci == null) {
       showToast(
         context,
-        '${iface.name.toUpperCase()} 为系统动态生成的接口，请在所属主接口中修改配置',
+        tr("{0} 为系统动态生成的接口，请在所属主接口中修改配置", [iface.name.toUpperCase()]),
         level: ui.BannerLevel.info,
       );
       return;
@@ -1107,7 +1110,7 @@ class _InterfacesPageState extends State<InterfacesPage>
       topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
-        title: const Text('网络接口'),
+        title: Text(tr("网络接口")),
         loading: store.busyNotifier,
         pillActions: [
           BarRefreshIconButton(
@@ -1117,7 +1120,7 @@ class _InterfacesPageState extends State<InterfacesPage>
         ],
         menuItemsBuilder: () => [
           ui.PopupMenuItem(
-            label: '刷新接口状态与流量',
+            label: tr("刷新接口状态与流量"),
             glyph: AppIcons.refresh,
             onPressed: () => unawaited(_refresh(showIndicator: true)),
           ),
@@ -1137,7 +1140,7 @@ class _InterfacesPageState extends State<InterfacesPage>
           if (items.isEmpty) {
             return Center(
               child: Text(
-                store.networkError ?? '暂无网络接口',
+                store.networkError ?? tr("暂无网络接口"),
                 style: ui.AppTextStyle.subheadline
                     .of(context)
                     .copyWith(color: cs.onSurfaceVariant),
@@ -1177,8 +1180,8 @@ class _InterfacesPageState extends State<InterfacesPage>
                                 tone: StatusTone.info,
                               ),
                               if (iface.isDynamic && iface.uci == null)
-                                const StatusPill(
-                                  label: '动态',
+                                StatusPill(
+                                  label: tr("动态"),
                                   tone: StatusTone.muted,
                                   compact: true,
                                 ),
@@ -1187,8 +1190,8 @@ class _InterfacesPageState extends State<InterfacesPage>
                         ),
                         StatusPill(
                           label: iface.up
-                              ? '已连通'
-                              : (iface.pending ? '连接中' : '已断开'),
+                              ? tr("已连通")
+                              : (iface.pending ? tr("连接中") : tr("已断开")),
                           tone: iface.up
                               ? StatusTone.success
                               : (iface.pending
@@ -1213,7 +1216,7 @@ class _InterfacesPageState extends State<InterfacesPage>
                         children: [
                           if (iface.l3Device != null || iface.device != null)
                             KeyValueRow(
-                              label: '设备',
+                              label: tr("设备"),
                               value: [
                                 iface.l3Device ?? iface.device!,
                                 if (iface.mtu != null && iface.mtu! > 0)
@@ -1229,7 +1232,7 @@ class _InterfacesPageState extends State<InterfacesPage>
                               mono: true,
                               onTap: () => copyWithToast(
                                 context,
-                                'MAC 地址',
+                                tr("MAC 地址"),
                                 iface.macAddr!,
                               ),
                             ),
@@ -1250,7 +1253,7 @@ class _InterfacesPageState extends State<InterfacesPage>
                           if (iface.gateway != null) ...[
                             const ui.Divider(height: 1),
                             KeyValueRow(
-                              label: '网关',
+                              label: tr("网关"),
                               value: iface.gateway!,
                               mono: true,
                             ),
@@ -1279,7 +1282,7 @@ class _InterfacesPageState extends State<InterfacesPage>
                           if (iface.uptime != null) ...[
                             const ui.Divider(height: 1),
                             KeyValueRow(
-                              label: '在线时长',
+                              label: tr("在线时长"),
                               value: FormatUtils.formatUptimeCompact(
                                 iface.uptime,
                               ),
@@ -1294,26 +1297,26 @@ class _InterfacesPageState extends State<InterfacesPage>
                         Expanded(
                           child: ui.FilledButton(
                             onPressed: busy ? null : () => _openEditor(iface),
-                            child: const Text('接口设置'),
+                            child: Text(tr("接口设置")),
                           ),
                         ),
                         if (iface.name != 'lan')
                           ui.PopupAnchor(
                             targetBuilder: (open) => ui.TonalButton(
                               size: ui.TonalButtonSize.section,
-                              label: busy ? '处理中' : '操作',
+                              label: busy ? tr("处理中") : tr("操作"),
                               onPressed: busy ? null : open,
                             ),
                             popupBuilder: (_) => ui.PopupMenu(
                               items: [
                                 ui.PopupMenuItem(
-                                  label: '重连接口',
+                                  label: tr("重连接口"),
                                   glyph: AppIcons.refresh,
                                   onPressed: () =>
                                       _controlIface(iface, 'restart'),
                                 ),
                                 ui.PopupMenuItem(
-                                  label: iface.up ? '断开接口' : '启动接口',
+                                  label: iface.up ? tr("断开接口") : tr("启动接口"),
                                   glyph: AppIcons.power,
                                   danger: iface.up,
                                   onPressed: () => _controlIface(
@@ -1323,7 +1326,7 @@ class _InterfacesPageState extends State<InterfacesPage>
                                 ),
                                 if (iface.proto.contains('dhcp'))
                                   ui.PopupMenuItem(
-                                    label: 'DHCP 续租',
+                                    label: tr("DHCP 续租"),
                                     glyph: AppIcons.globe,
                                     onPressed: () =>
                                         _controlIface(iface, 'renew'),
@@ -1422,19 +1425,19 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
 
   Future<void> _save() async {
     if (_proto == 'static' && _ipCtrl.text.trim().isEmpty) {
-      showToast(context, '静态协议需填写 IPv4 地址', level: ui.BannerLevel.warning);
+      showToast(context, tr("静态协议需填写 IPv4 地址"), level: ui.BannerLevel.warning);
       return;
     }
     if (_proto == 'pppoe' && _userCtrl.text.trim().isEmpty) {
-      showToast(context, 'PPPoE 需填写宽带账号', level: ui.BannerLevel.warning);
+      showToast(context, tr("PPPoE 需填写宽带账号"), level: ui.BannerLevel.warning);
       return;
     }
     if (widget.iface.name == 'lan') {
       final ok = await showConfirmDialog(
         context,
-        title: '修改 LAN 接口',
-        message: '更改 LAN 地址或协议后可能需要使用新 IP 重新连接。',
-        confirmLabel: '确认保存',
+        title: tr("修改 LAN 接口"),
+        message: tr("更改 LAN 地址或协议后可能需要使用新 IP 重新连接。"),
+        confirmLabel: tr("确认保存"),
         destructive: true,
       );
       if (!ok || !mounted) return;
@@ -1475,17 +1478,17 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
 
   @override
   Widget build(BuildContext context) {
-    const protos = [
+    final protos = [
       ('dhcp', 'DHCP'),
       ('pppoe', 'PPPoE'),
-      ('static', '静态 IP'),
+      ('static', tr("静态 IP")),
       ('dhcpv6', 'DHCPv6'),
-      ('none', '不配置'),
+      ('none', tr("不配置")),
     ];
     return FlClashSheetScaffold(
-      title: '接口 ${widget.iface.name.toUpperCase()}',
+      title: tr("接口 {0}", [widget.iface.name.toUpperCase()]),
       accentAction: GlassCircleButton(
-        tooltip: '保存并重载接口',
+        tooltip: tr("保存并重载接口"),
         isSelected: true,
         onPressed: _saving ? null : _save,
         icon: const ui.GlyphIcon(ui.Glyphs.check, size: 19),
@@ -1506,7 +1509,7 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const SheetFieldLabel('协议'),
+                  SheetFieldLabel(tr("协议")),
                   Wrap(
                     spacing: 6,
                     runSpacing: 6,
@@ -1521,7 +1524,7 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                   ),
                   const SizedBox(height: 14),
                   if (_proto == 'static') ...[
-                    const SheetFieldLabel('IPv4 地址'),
+                    SheetFieldLabel(tr("IPv4 地址")),
                     ui.TextField(
                       controller: _ipCtrl,
                       decoration: const ui.InputDecoration(
@@ -1536,7 +1539,7 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const SheetFieldLabel('子网掩码'),
+                              SheetFieldLabel(tr("子网掩码")),
                               ui.TextField(controller: _maskCtrl),
                             ],
                           ),
@@ -1545,11 +1548,11 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const SheetFieldLabel('默认网关'),
+                              SheetFieldLabel(tr("默认网关")),
                               ui.TextField(
                                 controller: _gwCtrl,
-                                decoration: const ui.InputDecoration(
-                                  hintText: '可选',
+                                decoration: ui.InputDecoration(
+                                  hintText: tr("可选"),
                                 ),
                               ),
                             ],
@@ -1560,21 +1563,21 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                     const SizedBox(height: 14),
                   ],
                   if (_proto == 'pppoe') ...[
-                    const SheetFieldLabel('宽带账号'),
+                    SheetFieldLabel(tr("宽带账号")),
                     ui.TextField(controller: _userCtrl),
                     const SizedBox(height: 12),
-                    const SheetFieldLabel('宽带密码'),
+                    SheetFieldLabel(tr("宽带密码")),
                     ui.SecretTextFormField(controller: _passCtrl),
                     const SizedBox(height: 12),
-                    const SheetFieldLabel('获取 IPv6'),
+                    SheetFieldLabel(tr("获取 IPv6")),
                     ui.SegmentedControl<String>(
                       value: _ipv6Mode == '0' ? '0' : 'auto',
-                      segments: const [('auto', '自动'), ('0', '禁用')],
+                      segments: [('auto', tr("自动")), ('0', tr("禁用"))],
                       onChanged: (v) => setState(() => _ipv6Mode = v),
                     ),
                     const SizedBox(height: 14),
                   ],
-                  const SheetFieldLabel('自定义 DNS（空格分隔）'),
+                  SheetFieldLabel(tr("自定义 DNS（空格分隔）")),
                   ui.TextField(
                     controller: _dnsCtrl,
                     decoration: const ui.InputDecoration(
@@ -1589,7 +1592,7 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('物理设备'),
+                            SheetFieldLabel(tr("物理设备")),
                             ui.TextField(controller: _deviceCtrl),
                           ],
                         ),
@@ -1619,7 +1622,7 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('跃点数 (Metric)'),
+                            SheetFieldLabel(tr("跃点数 (Metric)")),
                             ui.TextField(
                               controller: _metricCtrl,
                               keyboardType: TextInputType.number,
@@ -1634,11 +1637,11 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('克隆 MAC'),
+                            SheetFieldLabel(tr("克隆 MAC")),
                             ui.TextField(
                               controller: _macCtrl,
-                              decoration: const ui.InputDecoration(
-                                hintText: '默认',
+                              decoration: ui.InputDecoration(
+                                hintText: tr("默认"),
                               ),
                             ),
                           ],
@@ -1650,19 +1653,19 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                   SheetSectionCard(
                     children: [
                       SettingsToggleRow(
-                        label: '开机自动启动',
+                        label: tr("开机自动启动"),
                         value: _auto,
                         onChanged: (v) => setState(() => _auto = v),
                       ),
                       const ui.Divider(height: 8),
                       SettingsToggleRow(
-                        label: '使用对端通告 DNS',
+                        label: tr("使用对端通告 DNS"),
                         value: _peerdns,
                         onChanged: (v) => setState(() => _peerdns = v),
                       ),
                       const ui.Divider(height: 8),
                       SettingsToggleRow(
-                        label: '设为默认网关',
+                        label: tr("设为默认网关"),
                         value: _defaultroute,
                         onChanged: (v) => setState(() => _defaultroute = v),
                       ),
@@ -1673,7 +1676,7 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
                     height: 48,
                     child: ui.FilledButton(
                       onPressed: _saving ? null : _save,
-                      child: Text(_saving ? '应用中…' : '保存并重载接口'),
+                      child: Text(_saving ? tr("应用中…") : tr("保存并重载接口")),
                     ),
                   ),
                 ],
@@ -1753,9 +1756,9 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
   Future<void> _deleteRule(UpnpRule rule) async {
     final ok = await showConfirmDialog(
       context,
-      title: '删除 UPnP 映射',
+      title: tr("删除 UPnP 映射"),
       message: '${rule.proto} :${rule.extPort} → ${rule.intAddr}:${rule.intPort}',
-      confirmLabel: '删除',
+      confirmLabel: tr("删除"),
       destructive: true,
     );
     if (!ok || !mounted) return;
@@ -1816,18 +1819,22 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
     ];
     List<ui.PopupMenuItem> buildMenu() => [
       ui.PopupMenuItem(
-        label: _testingNat ? 'NAT 检测中…' : 'MaoFan NAT 探测',
+        label: store.maofanMissing
+            ? tr("NAT 探测不可用")
+            : _testingNat
+            ? tr("NAT 检测中…")
+            : tr("MaoFan NAT 探测"),
         glyph: AppIcons.bolt,
-        onPressed: _testingNat ? null : _triggerNat,
+        onPressed: store.maofanMissing || _testingNat ? null : _triggerNat,
       ),
       ui.PopupMenuItem(
-        label: 'UPnP 后台设置',
+        label: tr("UPnP 后台设置"),
         glyph: AppIcons.settings,
         section: const ui.PopupMenuSection(),
         onPressed: _openBackendConfig,
       ),
       ui.PopupMenuItem(
-        label: '访问控制规则 (ACL)',
+        label: tr("访问控制规则 (ACL)"),
         glyph: AppIcons.shield,
         onPressed: _openAclRules,
       ),
@@ -1865,26 +1872,26 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
                 BentoTwoColumn(
                   gap: 10,
                   left: SheetStatTile(
-                    value: natDesc.label,
-                    label: nat?.mappedIp != null
+                    value: store.maofanMissing ? tr("不可用") : natDesc.label,
+                    label: store.maofanMissing ? tr("NAT 探测") : nat?.mappedIp != null
                         ? '${nat!.mappedIp}${nat.mappedPort != null ? ':${nat.mappedPort}' : ''}'
-                        : '点击探测 NAT',
-                    valueColor: statusPalette(
+                        : tr("点击探测 NAT"),
+                    valueColor: store.maofanMissing ? cs.onSurfaceVariant : statusPalette(
                       context,
                       toneFromKey(natDesc.tone),
                     ).fg,
-                    onPressed: _testingNat ? null : _triggerNat,
+                    onPressed: store.maofanMissing || _testingNat ? null : _triggerNat,
                   ),
                   right: SheetStatTile(
                     value: '${rules.length}',
-                    label: '活跃 UPnP 映射',
+                    label: tr("活跃 UPnP 映射"),
                   ),
                 ),
                 const SizedBox(height: 16),
 
                 // UPnP Service Toggle & Backend Navigation (Screenshot 1 section card)
                 SheetSectionCard(
-                  title: '服务与配置',
+                  title: tr("服务与配置"),
                   children: [
                     Padding(
                       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1892,7 +1899,7 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
                         children: [
                           Expanded(
                             child: Text(
-                              'UPnP / NAT-PMP 服务',
+                              tr("UPnP / NAT-PMP 服务"),
                               style: ui.AppTextStyle.subheadline.of(
                                 context,
                                 emphasized: true,
@@ -1917,7 +1924,7 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
                           children: [
                             Expanded(
                               child: Text(
-                                'UPnP 后台设置',
+                                tr("UPnP 后台设置"),
                                 style: ui.AppTextStyle.subheadline.of(context),
                               ),
                             ),
@@ -1949,12 +1956,12 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
                           children: [
                             Expanded(
                               child: Text(
-                                '访问控制规则 (ACL)',
+                                tr("访问控制规则 (ACL)"),
                                 style: ui.AppTextStyle.subheadline.of(context),
                               ),
                             ),
                             Text(
-                              '${upnpCfg?.permRules.length ?? 0} 条',
+                              tr("{0} 条", [upnpCfg?.permRules.length ?? 0]),
                               style: ui.AppTextStyle.caption1
                                   .of(context)
                                   .toTabular
@@ -1975,7 +1982,7 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
                 const SizedBox(height: 16),
 
                 SheetSectionCard(
-                  title: '活跃映射 (${rules.length})',
+                  title: tr("活跃映射 ({0})", [rules.length]),
                   padding: rules.isEmpty
                       ? const EdgeInsets.symmetric(vertical: 22)
                       : const EdgeInsets.symmetric(vertical: 4, horizontal: 8),
@@ -1983,7 +1990,7 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
                     if (rules.isEmpty)
                       Center(
                         child: Text(
-                          '暂无活跃映射',
+                          tr("暂无活跃映射"),
                           style: ui.AppTextStyle.footnote
                               .of(context)
                               .copyWith(color: cs.onSurfaceVariant),
@@ -2044,7 +2051,7 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
                                 ),
                               ),
                               ui.IconButton(
-                                tooltip: '删除',
+                                tooltip: tr("删除"),
                                 onPressed: _deletingNum == rules[i].num
                                     ? null
                                     : () => _deleteRule(rules[i]),
@@ -2072,7 +2079,7 @@ class _NatUpnpRootSheetState extends State<_NatUpnpRootSheet> {
         topBackdrop: const TopThemeGradient(),
         bar: RouterScaffoldBar(
           showBack: true,
-          title: const Text('UPnP 与 NAT'),
+          title: Text(tr("UPnP 与 NAT")),
           loading: store.busyNotifier,
           pillActions: pillActions,
           menuItemsBuilder: buildMenu,
@@ -2171,7 +2178,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
     final cs = context.colorScheme;
     final ifaceOptions = widget.store.snapshot?.settings.interfaces ?? const [];
     final saveBtn = GlassCircleButton(
-      tooltip: '保存并重启 UPnP',
+      tooltip: tr("保存并重启 UPnP"),
       isSelected: true,
       onPressed: _saving ? null : _save,
       icon: const ui.GlyphIcon(ui.Glyphs.check, size: 19),
@@ -2198,14 +2205,14 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                   SheetSectionCard(
                     children: [
                       SettingsToggleRow(
-                        label: '启用 UPnP 服务',
+                        label: tr("启用 UPnP 服务"),
                         value: _cfg.enabled,
                         onChanged: (v) =>
                             setState(() => _cfg = _cfg.copyWith(enabled: v)),
                       ),
                       const ui.Divider(height: 8),
                       SettingsToggleRow(
-                        label: 'UPnP 协议',
+                        label: tr("UPnP 协议"),
                         value: _cfg.enableUpnp,
                         onChanged: (v) =>
                             setState(() => _cfg = _cfg.copyWith(enableUpnp: v)),
@@ -2220,21 +2227,21 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                       ),
                       const ui.Divider(height: 8),
                       SettingsToggleRow(
-                        label: '安全模式',
+                        label: tr("安全模式"),
                         value: _cfg.secureMode,
                         onChanged: (v) =>
                             setState(() => _cfg = _cfg.copyWith(secureMode: v)),
                       ),
                       const ui.Divider(height: 8),
                       SettingsToggleRow(
-                        label: 'IGDv1 兼容模式',
+                        label: tr("IGDv1 兼容模式"),
                         value: _cfg.igdv1,
                         onChanged: (v) =>
                             setState(() => _cfg = _cfg.copyWith(igdv1: v)),
                       ),
                       const ui.Divider(height: 8),
                       SettingsToggleRow(
-                        label: '详细日志输出',
+                        label: tr("详细日志输出"),
                         value: _cfg.logOutput,
                         onChanged: (v) =>
                             setState(() => _cfg = _cfg.copyWith(logOutput: v)),
@@ -2249,7 +2256,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('外部接口'),
+                            SheetFieldLabel(tr("外部接口")),
                             ui.TextField(controller: _extIfCtrl),
                           ],
                         ),
@@ -2258,7 +2265,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('内部接口'),
+                            SheetFieldLabel(tr("内部接口")),
                             ui.TextField(controller: _intIfCtrl),
                           ],
                         ),
@@ -2290,7 +2297,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('下行速率 (KB/s)'),
+                            SheetFieldLabel(tr("下行速率 (KB/s)")),
                             ui.TextField(
                               controller: _downCtrl,
                               keyboardType: TextInputType.number,
@@ -2302,7 +2309,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('上行速率 (KB/s)'),
+                            SheetFieldLabel(tr("上行速率 (KB/s)")),
                             ui.TextField(
                               controller: _upCtrl,
                               keyboardType: TextInputType.number,
@@ -2320,7 +2327,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('监听端口'),
+                            SheetFieldLabel(tr("监听端口")),
                             ui.TextField(
                               controller: _portCtrl,
                               keyboardType: TextInputType.number,
@@ -2332,7 +2339,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('清理阈值'),
+                            SheetFieldLabel(tr("清理阈值")),
                             ui.TextField(
                               controller: _cleanThreshCtrl,
                               keyboardType: TextInputType.number,
@@ -2344,7 +2351,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const SheetFieldLabel('清理间隔(s)'),
+                            SheetFieldLabel(tr("清理间隔(s)")),
                             ui.TextField(
                               controller: _cleanIntCtrl,
                               keyboardType: TextInputType.number,
@@ -2355,20 +2362,20 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  const SheetFieldLabel('租约文件'),
+                  SheetFieldLabel(tr("租约文件")),
                   ui.TextField(controller: _leaseCtrl),
                   const SizedBox(height: 12),
-                  const SheetFieldLabel('展示地址'),
+                  SheetFieldLabel(tr("展示地址")),
                   ui.TextField(
                     controller: _urlCtrl,
-                    decoration: const ui.InputDecoration(hintText: '可选'),
+                    decoration: ui.InputDecoration(hintText: tr("可选")),
                   ),
                   const SizedBox(height: 16),
                   SizedBox(
                     height: 48,
                     child: ui.FilledButton(
                       onPressed: _saving ? null : _save,
-                      child: Text(_saving ? '应用中…' : '保存并重启 UPnP'),
+                      child: Text(_saving ? tr("应用中…") : tr("保存并重启 UPnP")),
                     ),
                   ),
                 ],
@@ -2384,7 +2391,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
         topBackdrop: const TopThemeGradient(),
         bar: RouterScaffoldBar(
           showBack: true,
-          title: const Text('UPnP 后台设置'),
+          title: Text(tr("UPnP 后台设置")),
           accentAction: saveBtn,
         ),
         body: body,
@@ -2392,7 +2399,7 @@ class _UpnpBackendConfigPageState extends State<_UpnpBackendConfigPage> {
     }
 
     return FlClashSheetScaffold(
-      title: 'UPnP 后台设置',
+      title: tr("UPnP 后台设置"),
       showBack: true,
       accentAction: saveBtn,
       body: body,
@@ -2424,16 +2431,16 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
       context: context,
       child: StatefulBuilder(
         builder: (ctx, setLocal) => ui.AlertDialog(
-          title: '新增访问控制规则',
+          title: tr("新增访问控制规则"),
           hasFields: true,
           actions: [
             ui.TextButton(
               onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
+              child: Text(tr("取消")),
             ),
             ui.TextButton(
               onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('添加'),
+              child: Text(tr("添加")),
             ),
           ],
           child: Column(
@@ -2443,24 +2450,24 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
             children: [
               ui.SegmentedControl<String>(
                 value: action,
-                segments: const [('allow', '允许'), ('deny', '拒绝')],
+                segments: [('allow', tr("允许")), ('deny', tr("拒绝"))],
                 onChanged: (v) => setLocal(() => action = v),
               ),
               ui.TextField(
                 controller: extCtrl,
-                decoration: const ui.InputDecoration(hintText: '外部端口范围'),
+                decoration: ui.InputDecoration(hintText: tr("外部端口范围")),
               ),
               ui.TextField(
                 controller: addrCtrl,
-                decoration: const ui.InputDecoration(hintText: '内部 CIDR'),
+                decoration: ui.InputDecoration(hintText: tr("内部 CIDR")),
               ),
               ui.TextField(
                 controller: intCtrl,
-                decoration: const ui.InputDecoration(hintText: '内部端口范围'),
+                decoration: ui.InputDecoration(hintText: tr("内部端口范围")),
               ),
               ui.TextField(
                 controller: commentCtrl,
-                decoration: const ui.InputDecoration(hintText: '备注（可选）'),
+                decoration: ui.InputDecoration(hintText: tr("备注（可选）")),
               ),
             ],
           ),
@@ -2497,7 +2504,7 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
     final cs = context.colorScheme;
     final addAction = [
       ui.IconButton(
-        tooltip: '新增规则',
+        tooltip: tr("新增规则"),
         onPressed: _addRuleDialog,
         icon: const ui.GlyphIcon(AppIcons.plus, size: 20),
       ),
@@ -2524,7 +2531,7 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
                     padding: const EdgeInsets.symmetric(vertical: 30),
                     child: Center(
                       child: Text(
-                        '暂无 ACL 规则',
+                        tr("暂无 ACL 规则"),
                         style: ui.AppTextStyle.footnote
                             .of(context)
                             .copyWith(color: cs.onSurfaceVariant),
@@ -2545,7 +2552,7 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
                           child: Row(
                             children: [
                               StatusPill(
-                                label: r.action == 'allow' ? '允许' : '拒绝',
+                                label: r.action == 'allow' ? tr("允许") : tr("拒绝"),
                                 tone: r.action == 'allow'
                                     ? StatusTone.success
                                     : StatusTone.error,
@@ -2568,7 +2575,7 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
                                       ),
                                     ),
                                     Text(
-                                      '外:${r.extPorts} → ${r.intAddr}:${r.intPorts}',
+                                      tr("外:{0} → {1}:{2}", [r.extPorts, r.intAddr, r.intPorts]),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: ui.AppTextStyle.caption2
@@ -2583,7 +2590,7 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
                                 ),
                               ),
                               ui.IconButton(
-                                tooltip: '删除',
+                                tooltip: tr("删除"),
                                 onPressed: _busySec == r.section
                                     ? null
                                     : () => _deleteRule(r),
@@ -2608,7 +2615,7 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
         topBackdrop: const TopThemeGradient(),
         bar: RouterScaffoldBar(
           showBack: true,
-          title: const Text('访问控制规则'),
+          title: Text(tr("访问控制规则")),
           pillActions: addAction,
         ),
         body: body,
@@ -2616,7 +2623,7 @@ class _UpnpAclRulesPageState extends State<_UpnpAclRulesPage> {
     }
 
     return FlClashSheetScaffold(
-      title: '访问控制规则',
+      title: tr("访问控制规则"),
       showBack: true,
       pillActions: addAction,
       body: body,
