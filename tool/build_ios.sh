@@ -52,7 +52,7 @@ cd "$work"
 chmod -R u+rwX,go+rX Payload
 for executable in Runner Frameworks/App.framework/App Frameworks/Flutter.framework/Flutter; do
   chmod 755 "Payload/Runner.app/$executable"
-  xcrun lipo -verify_arch arm64 "Payload/Runner.app/$executable"
+  xcrun lipo "Payload/Runner.app/$executable" -verify_arch arm64
 done
 ipa="MyWRT-$release-$number-unsigned.ipa"
 zip -qry "$ipa" Payload
