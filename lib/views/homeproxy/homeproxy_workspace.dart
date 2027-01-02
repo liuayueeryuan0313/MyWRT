@@ -8,6 +8,7 @@ import 'package:prism_ui/prism_ui.dart' as ui;
 
 import '../../data/app_logger.dart';
 import '../../data/router_store.dart';
+import '../../data/ubus_client.dart';
 import '../../data/ubus_homeproxy_ext.dart';
 import '../../ui/app_icons.dart';
 import '../../ui/dashboard_chrome.dart';
@@ -53,6 +54,14 @@ class _HomeProxyPageState extends State<HomeProxyPage> {
 
   int _selected = 0;
   HomeProxyConfig _config = const HomeProxyConfig();
+  late final UbusClient _boundRouter;
+  late final int _boundSession;
+  int _refreshTicket = 0;
+
+  bool get _routerCurrent => mounted && !widget.store.isDisposed &&
+      _boundSession == widget.store.sessionGen &&
+      identical(_boundRouter, widget.store.client);
+
   bool _loading = true;
   bool _serviceBusy = false;
   bool _updatingSubs = false;
@@ -74,6 +83,8 @@ class _HomeProxyPageState extends State<HomeProxyPage> {
   @override
   void initState() {
     super.initState();
+    _boundRouter = widget.store.client;
+    _boundSession = widget.store.sessionGen;
     AppLogger.instance.event('homeproxy.page.open');
     final sum = widget.store.homeProxy;
     _config = HomeProxyConfig(
@@ -101,10 +112,10 @@ class _HomeProxyPageState extends State<HomeProxyPage> {
   void dispose() {
     AppLogger.instance.event('homeproxy.page.close');
     _reloadTimer?.cancel();
-    if (_pendingRestartOnDispose) {
+    if (_pendingRestartOnDispose && _routerCurrent) {
       _pendingRestartOnDispose = false;
       unawaited(
-        widget.store.client
+        _boundRouter
             .controlHomeProxyService('restart')
             .catchError((_) {}),
       );
@@ -149,25 +160,28 @@ class _HomeProxyPageState extends State<HomeProxyPage> {
     AppLogger.instance.event('homeproxy.sync', {
       'silent': silent, 'includeStatic': includeStatic,
     });
+    if (!_routerCurrent) return;
+    final ticket = ++_refreshTicket;
+    bool current() => _routerCurrent && ticket == _refreshTicket;
     if (!silent) {
       _busyNotifier.value = true;
       _loadError = null;
       _bump();
     }
     try {
-      final cfg = await widget.store.client.fetchHomeProxyConfig(
+      final cfg = await _boundRouter.fetchHomeProxyConfig(
         previous: _config,
         includeStatic: includeStatic,
-      );
-      if (!mounted) return;
+      ).timeout(const Duration(seconds: 12));
+      if (!current()) return;
       _loading = false;
       _syncStoreSummary(cfg);
     } catch (e) {
-      if (!mounted) return;
+      if (!current()) return;
       _loading = false;
-      _loadError = e.toString();
+      _loadError = e is TimeoutException ? tr('面板连接超时，请重试') : e.toString();
     } finally {
-      if (mounted) {
+      if (mounted && ticket == _refreshTicket) {
         _busyNotifier.value = false;
         _bump();
       }
@@ -180,17 +194,17 @@ class _HomeProxyPageState extends State<HomeProxyPage> {
     });
     _reloadTimer?.cancel();
     _pendingRestartOnDispose = !alreadyTriggered;
-    final client = widget.store.client;
+    final client = _boundRouter;
 
     Future<void> runReload() async {
       _pendingRestartOnDispose = false;
-      if (!mounted || seq != _switchSeq) return;
+      if (!_routerCurrent || seq != _switchSeq) return;
       _busyNotifier.value = true;
       try {
         if (!alreadyTriggered) {
           await client.controlHomeProxyService('restart');
         }
-        if (!mounted || seq != _switchSeq) return;
+        if (!_routerCurrent || seq != _switchSeq) return;
         await _refresh(silent: true, includeStatic: false);
       } catch (e) {
         if (mounted && seq == _switchSeq) {
@@ -806,7 +820,7 @@ class _HomeProxyPageState extends State<HomeProxyPage> {
           onPressed: () => unawaited(_refresh()),
         ),
         ui.IconButton(
-          tooltip: tr("基础设置"),
+          tooltip: tr("设置"),
           onPressed: _openSettingsSheet,
           icon: const ui.GlyphIcon(AppIcons.settings, size: 20),
         ),

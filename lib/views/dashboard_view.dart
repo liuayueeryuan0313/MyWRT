@@ -600,7 +600,10 @@ class _DashboardViewState extends State<DashboardView> {
         cpuPct,
         memPct,
       ),
-      DashboardCardId.ports => _buildPortsCard(context, snap),
+      DashboardCardId.ports => ListenableBuilder(
+        listenable: store.networkRevision,
+        builder: (context, _) => _buildPortsCard(context, snap),
+      ),
       DashboardCardId.openclash => ListenableBuilder(
         listenable: store.appsRevision,
         builder: (context, _) => _buildOpenClashMiniCard(context, store),
@@ -621,7 +624,8 @@ class _DashboardViewState extends State<DashboardView> {
   }
 
   Widget _buildPortsCard(BuildContext context, SnapshotResponse snap) {
-    final allPorts = [...snap.ports, ...snap.usbPorts];
+    final ethernet = resolveEthernetPorts(snap, widget.store.deviceStatuses);
+    final allPorts = [...ethernet, ...snap.usbPorts];
     const rowGap = 8.0;
     final cong = FormatUtils.describeCongestion(snap.features.congestion);
     return ui.OpenContainer<void>(
@@ -630,9 +634,7 @@ class _DashboardViewState extends State<DashboardView> {
       closedBuilder: (context, open) => DashboardCard(
         // The 48pt control has its own vertical inset around the 32pt
         // disclosure. Avoid counting that inset again above this header.
-        padding: defaultTargetPlatform == TargetPlatform.iOS
-            ? const EdgeInsets.fromLTRB(14, 6, 14, 14)
-            : const EdgeInsets.all(14),
+        padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
         onPressed: open,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -646,10 +648,13 @@ class _DashboardViewState extends State<DashboardView> {
                 spacing: 6,
                 children: [
                   StatusPill(
-                    label: snap.ports.isEmpty && widget.store.maofanMissing
+                    label: ethernet.isEmpty && widget.store.maofanMissing
                         ? tr("网口不可用")
-                        : tr("{0}/{1} 连通", [snap.ports.where((p) => p.up).length, snap.ports.length]),
-                    tone: snap.ports.isEmpty
+                        : tr("{0}/{1} 连通", [
+                            ethernet.where((p) => p.up).length,
+                            ethernet.length,
+                          ]),
+                    tone: ethernet.isEmpty
                         ? StatusTone.muted
                         : StatusTone.success,
                     compact: true,
@@ -666,30 +671,7 @@ class _DashboardViewState extends State<DashboardView> {
             ),
             if (allPorts.isNotEmpty) ...[
               const SizedBox(height: rowGap),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  const gap = 6.0;
-                  final cols =
-                      ((constraints.maxWidth + gap) /
-                              (MediaQuery.textScalerOf(context).scale(72) +
-                                  gap))
-                          .floor()
-                          .clamp(2, 6);
-                  final tileW =
-                      (constraints.maxWidth - gap * (cols - 1)) / cols;
-                  return Wrap(
-                    spacing: gap,
-                    runSpacing: rowGap,
-                    children: [
-                      for (final p in allPorts)
-                        SizedBox(
-                          width: tileW,
-                          child: PortStatusTile(port: p, compact: true),
-                        ),
-                    ],
-                  );
-                },
-              ),
+              PortPanel(ports: allPorts, onSelect: (_) => open()),
             ],
             TweenAnimationBuilder<double>(
               tween: Tween(end: _accelerationExpanded ? 1.0 : 0.0),
@@ -1281,51 +1263,11 @@ class _DashboardViewState extends State<DashboardView> {
               MaofanMissingBanner(store: store),
               const SizedBox(height: 12),
             ],
-            if (store.autoCheckAppUpdate && store.hasAppUpdate) ...[
-              DashboardCard(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 12,
-                ),
-                fill: cs.primaryContainer,
-                onPressed: () => Navigator.of(context).push(
-                  ui.CardPageRoute<void>(
-                    builder: (_) => AboutPage(store: store),
-                  ),
-                ),
-                child: Row(
-                  spacing: 10,
-                  children: [
-                    ui.GlyphIcon(
-                      AppIcons.download,
-                      size: 18,
-                      color: cs.onPrimaryContainer,
-                    ),
-                    Expanded(
-                      child: Text(
-                        store.isIOSAppUpdate &&
-                                !store.latestAppReleaseHasIOSPackage
-                            ? tr("发现新版本 v{0}，暂未提供 iOS 安装包", [
-                                store.latestAppRelease!.version,
-                              ])
-                            : tr("MyWRT v{0} 可更新", [
-                                store.latestAppRelease!.version,
-                              ]),
-                        style: ui.AppTextStyle.subheadline
-                            .of(context, emphasized: true)
-                            .copyWith(color: cs.onPrimaryContainer),
-                      ),
-                    ),
-                    ui.GlyphIcon(
-                      ui.Glyphs.chevronForward,
-                      size: 16,
-                      color: cs.onPrimaryContainer,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-            ],
+            if (store.hasAppUpdate) UpdateBanner(store: store, home: true),
+            if (store.hasMaofanUpdate &&
+                (store.autoCheckMaofan ||
+                    store.maofanUpgradeProgress?.isRunning == true))
+              UpdateBanner(store: store, home: true, maofan: true),
             if (store.lastError != null) ...[
               Builder(
                 builder: (context) {
@@ -1447,11 +1389,17 @@ class _DashboardViewState extends State<DashboardView> {
           Row(
             children: [
               Expanded(
-                child: Text(
-                  tr("网络流量"),
-                  style: ui.AppTextStyle.headline.of(context),
+                child: ui.SegmentedControl<_TrafficMode>(
+                  value: _trafficMode,
+                  segments: [
+                    (_TrafficMode.live, tr("实时")),
+                    (_TrafficMode.today, tr("今日")),
+                    (_TrafficMode.week, tr("7天")),
+                  ],
+                  onChanged: (m) => setState(() => _trafficMode = m),
                 ),
               ),
+              const SizedBox(width: 8),
               _ExpandButton(
                 label: tr("流量走势"),
                 expanded: _chartExpanded,
@@ -1463,16 +1411,6 @@ class _DashboardViewState extends State<DashboardView> {
                 },
               ),
             ],
-          ),
-          const SizedBox(height: 4),
-          ui.SegmentedControl<_TrafficMode>(
-            value: _trafficMode,
-            segments: [
-              (_TrafficMode.live, tr("实时")),
-              (_TrafficMode.today, tr("今日")),
-              (_TrafficMode.week, tr("7天")),
-            ],
-            onChanged: (m) => setState(() => _trafficMode = m),
           ),
           const SizedBox(height: 12),
           if (store.maofanMissing && _trafficMode != _TrafficMode.live)

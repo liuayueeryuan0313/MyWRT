@@ -577,28 +577,37 @@ class NavigationDock extends StatelessWidget {
       child: SizedBox(
         width: _widestPhone,
         height: insetOf(context),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            IgnorePointer(
-              child: _dockSlot(
-                context,
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(_barHeight),
-                  child: BackdropFilter(
-                    filter: ui.ImageFilter.blur(sigmaX: 9, sigmaY: 9),
-                    child: const SizedBox.expand(),
+        // Scale the glass and the native view together. Keep UIKit's layout
+        // bounds stable so it never truncates labels while expanding.
+        child: AnimatedScale(
+          scale: compact ? 0.82 : 1,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 280),
+          curve: Curves.easeOutCubic,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              IgnorePointer(
+                child: _dockSlot(
+                  context,
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(_barHeight),
+                    child: BackdropFilter(
+                      filter: ui.ImageFilter.blur(sigmaX: 5, sigmaY: 5),
+                      child: const SizedBox.expand(),
+                    ),
                   ),
                 ),
               ),
-            ),
-            IOSRouteControl(
-              pageChrome: true,
-              native: _native,
-              inPage: _nativeTransition,
-              hideWhileCovered: true,
-            ),
-          ],
+              IOSRouteControl(
+                pageChrome: true,
+                native: _native,
+                inPage: _nativeTransition,
+                hideWhileCovered: true,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -615,6 +624,7 @@ class NavigationDock extends StatelessWidget {
         child: IOSControl(
           'dock',
           {
+            'compact': compact,
             'labels': [for (final item in destinations) item.label],
             'icons': images,
             'index': selectedIndex,
@@ -638,6 +648,7 @@ class NavigationDock extends StatelessWidget {
   Widget _nativeTransition(BuildContext context) => _dockSlot(
     context,
     FloatingNavigationBar(
+      collapseProgress: compact ? 1 : 0,
       destinations: destinations,
       selectedIndex: selectedIndex,
       onSelected: onSelected,

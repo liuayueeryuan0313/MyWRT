@@ -612,6 +612,54 @@ Inter-|   Receive                                                |  Transmit
       },
     );
 
+    testWidgets('PortPanel fits six ports and wraps additional ports', (
+      tester,
+    ) async {
+      for (final count in [6, 7, 9]) {
+        final ports = [
+          for (var i = 0; i < count; i++)
+            PortInfo(
+              name: 'eth$i',
+              label: i == 0 ? 'WAN' : (i == count - 1 ? 'USB 3.0' : 'LAN$i'),
+              role: i == 0 ? 'wan' : 'lan',
+              media: i == count - 1 ? 'usb' : 'rj45',
+              up: true,
+              speed: 2500,
+            ),
+        ];
+        PortInfo? selected;
+        await tester.pumpWidget(
+          _wrapApp(
+            Center(
+              child: SizedBox(
+                width: 280,
+                child: PortPanel(ports: ports, onSelect: (p) => selected = p),
+              ),
+            ),
+          ),
+        );
+        await _pumpFrames(tester);
+        final panel = find.byType(PortPanel);
+        final bounds = tester.getRect(panel);
+        expect(
+          find.descendant(of: panel, matching: find.byType(Scrollable)),
+          findsNothing,
+        );
+        for (final port in ports) {
+          final label = tester.getRect(find.text(port.label));
+          expect(bounds.contains(label.topLeft), isTrue);
+          expect(bounds.contains(label.bottomRight), isTrue);
+        }
+        final first = tester.getCenter(find.text('WAN')).dy;
+        final last = tester.getCenter(find.text('USB 3.0')).dy;
+        expect(last, count == 6 ? closeTo(first, 3) : greaterThan(first + 30));
+        await tester.tap(find.text('USB 3.0'));
+        expect(selected, ports.last);
+        expect(tester.takeException(), isNull);
+      }
+      await _unmountCleanly(tester);
+    });
+
     testWidgets(
       'DashboardView ports card navigates to redesigned PortsPage with expandable details',
       (tester) async {

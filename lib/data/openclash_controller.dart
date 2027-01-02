@@ -177,6 +177,7 @@ class OpenClashController {
   String resolvedEndpointLabel = '';
   MihomoVersion? version;
   MihomoConfigs configs = const MihomoConfigs();
+  bool hasLiveConfigs = false;
 
   // Telemetry (Overview)
   final List<MihomoTrafficSample> trafficHistory = [];
@@ -365,7 +366,7 @@ class OpenClashController {
   void _profileChanged() {
     if (!_current) return _sessionChanged();
     final tunnel = _sshTunnel;
-    if (tunnel != null && store.activeProfile?.sshPort != tunnel.routerPort) {
+    if (tunnel != null && !tunnel.matchesProfile(store.terminalProfile)) {
       unawaited(_disconnectMihomo());
     }
   }
@@ -393,100 +394,38 @@ class OpenClashController {
     }
   }
 
-  bool _targetMatches(String host, bool tunnel) {
-    final routerHost = Uri.tryParse(_boundBase)?.host;
-    return _current &&
-        routerHost == host &&
-        InternetAddress.tryParse(host) != null &&
-        (!tunnel || store.activeProfile?.sshHost == host);
-  }
-
-  Future<void> _guard(
+  void _authorizeController(
     MihomoClient client,
-    String host,
-    int port,
-    SshLocalTunnel? tunnel, {
-    bool watch = false,
-  }) async {
-    if (!_current) throw const MihomoException('路由器已切换');
-    if (_boundRouter.isDemo) return;
-    final expected = uci.owner;
-    final epoch = _connectionEpoch;
-    final profile = store.activeProfile;
-    bool matches() =>
-        _targetMatches(host, tunnel != null) &&
-        !client.isClosed &&
-        _connectionEpoch == epoch &&
-        (!watch || identical(client, _mihomo)) &&
-        expected != null &&
-        uci.owner == expected &&
-        client.baseUri.scheme == 'http' &&
-        (tunnel == null
-            ? client.baseUri.host == host && client.baseUri.port == port
-            : !tunnel.isClosed &&
-                  tunnel.remoteHost == '127.0.0.1' &&
-                  tunnel.remotePort == port &&
-                  tunnel.routerProfileId == _boundProfile &&
-                  tunnel.routerHost == host &&
-                  tunnel.routerPort == profile?.sshPort &&
-                  store.activeProfile?.sshPort == profile?.sshPort &&
-                  client.baseUri.host == '127.0.0.1' &&
-                  client.baseUri.port == tunnel.localPort &&
-                  (!watch || identical(tunnel, _sshTunnel)));
-    Future<void> check() async {
-      final actual = matches()
-          ? await _boundRouter.openClashOwner(
-              host,
-              port,
-              tunnel: tunnel != null,
-            )
-          : null;
-      if (actual == null || actual != expected || !matches()) {
-        client.close();
-        if (identical(_mihomo, client)) {
-          // A controller can fail its own socket/TLS gate while OpenClash's
-          // service owner remains valid. Keep the management shell usable;
-          // re-probe service identity independently before its actions.
-          mihomoError = tr('无法确认 OpenClash 控制器归属');
-          unawaited(_disconnectMihomo(clearError: false));
-          if (_current) unawaited(store.refreshApps());
-        }
-        final reason = _current && actual == null
-            ? await _boundRouter.openClashControllerMessage(
-                host,
-                port,
-                tunnel: tunnel != null,
-              )
-            : '无法确认 OpenClash 控制器归属';
-        if (_current && _mihomo == null && _connectionEpoch == epoch + 1) {
-          mihomoError = tr(reason);
-          _bumpStatus();
-        }
-        throw MihomoException(tr(reason));
-      }
-    }
-
-    await _authorizeController(client, check, watch: watch);
-  }
-
-  Future<void> _authorizeController(
-    MihomoClient client,
-    Future<void> Function() check, {
+    Future<void> Function(Set<ControllerPeer>) check, {
+    required bool direct,
     required bool watch,
-  }) async {
-    final gate = FreshControllerProofs(check);
+  }) {
+    final gate = FreshControllerProofs(
+      () => check(const {}),
+      verifyPeers: direct ? check : null,
+      onTimeout: () {
+        client.close();
+        if (!connectingMihomo && identical(client, _mihomo)) {
+          mihomoError = tr('面板连接超时，请重试');
+          unawaited(_disconnectMihomo(clearError: false));
+        }
+      },
+    );
     client.authorize = gate.require;
-    // Installation itself sends nothing; the first REST/WS *always* checks
-    // before opening, after connecting (before auth), and after its response.
-    // A separate eager probe immediately before the first preflight gave no
-    // extra protection and made every fresh workspace pay an extra RTT.
+    if (direct) {
+      client.trackDirectConnections();
+      client.authorizePeer = (peer) =>
+          gate.require(ControllerProofStage.connectedPeer, peer: peer);
+    }
     if (!watch || !_live(client)) return;
     _ownerWatch?.cancel();
     _ownerWatch = Timer.periodic(const Duration(seconds: 4), (timer) {
       if (!_live(client)) {
         timer.cancel();
       } else if (!_appPaused && mihomoConnected && !gate.pending) {
-        unawaited(gate.require(ControllerProofStage.watchdog).catchError((Object _) {}));
+        unawaited(
+          gate.require(ControllerProofStage.watchdog).catchError((Object _) {}),
+        );
       }
     });
   }
@@ -516,18 +455,6 @@ class OpenClashController {
         (store.openClash.installed && store.openClash.statusKnown &&
          (store.activeProfile == null ||
           store.activeProfile!.normalizedBaseUrl == store.client.baseUrl)));
-
-  Future<void> _verifyTunnelTarget(String host, int port) async {
-    final expected = uci.owner;
-    if (expected == null ||
-        !_targetMatches(host, true) ||
-        await _boundRouter.openClashOwner(host, port, tunnel: true) !=
-            expected ||
-        !_targetMatches(host, true) ||
-        expected != uci.owner) {
-      throw const MihomoException('无法确认 OpenClash 控制器归属');
-    }
-  }
 
   String get _profileKey =>
       '${initialPlugin?.id ?? 'openclash'}:$_boundBase:$_boundProfile';
@@ -652,9 +579,8 @@ class OpenClashController {
     }
     proxyColumns = p.getInt('oc_proxy_cols', fallback: 2).clamp(1, 3);
     final styleKey = p.getString('oc_proxy_style', fallback: 'expanded');
-    proxyViewStyle = styleKey == 'tabs'
-        ? ProxyViewStyle.tabs
-        : ProxyViewStyle.expanded;
+    proxyViewStyle = ProxyViewStyle.values.where((v) => v.name == styleKey).firstOrNull ??
+        ProxyViewStyle.expanded;
     final sortIdx = p.getInt('oc_proxy_sort', fallback: 0);
     proxySortMode =
         ProxySortMode.values[sortIdx.clamp(0, ProxySortMode.values.length - 1)];
@@ -672,7 +598,7 @@ class OpenClashController {
       p.getString('oc_log_level', fallback: 'info'),
     );
 
-    if (!isPlugin) endpointOverride = _readEndpoint(store, _profileKey);
+    endpointOverride = _readEndpoint(store, _profileKey);
 
     showGroupIcons = p.getBool('oc_show_group_icons', fallback: true);
     proxyGroupIconSize = p
@@ -719,7 +645,7 @@ class OpenClashController {
         proxyViewStyle = style;
         await store.prefs.setString(
           'oc_proxy_style',
-          style == ProxyViewStyle.expanded ? 'expanded' : 'tabs',
+          style.name,
         );
         _bumpProxies();
       });
@@ -768,32 +694,11 @@ class OpenClashController {
 
   Future<ActionResult> saveEndpointOverride(OpenClashEndpointOverride next) =>
       AppLogger.instance.trace('openclash.saveEndpointOverride', () async {
-        if (isPlugin) return (ok: false, message: tr('无法确认服务归属'));
         if (!_current) return (ok: false, message: tr('路由器已切换'));
-        if (!_boundRouter.isDemo && next.hasOverride) {
-          final target = resolveTargetEndpoint(next);
-          if (target.https) {
-            return (ok: false, message: tr('尚未验证 TLS 控制器的独立证书，不会发送密钥'));
-          }
-          if (!_targetMatches(target.host, next.preferSshTunnel)) {
-            return (ok: false, message: tr('控制器地址与已验证的路由器会话不一致'));
-          }
-          if ((next.customPort != null &&
-                  (next.customPort! < 1 || next.customPort! > 65535)) ||
-              next.customSecret.contains(RegExp(r'[\r\n]'))) {
-            return (ok: false, message: tr('控制器端口或密钥无效'));
-          }
-          final owner = uci.owner;
-          if (owner != null &&
-              await _boundRouter.openClashOwner(
-                    target.host,
-                    target.port,
-                    tunnel: next.preferSshTunnel,
-                  ) !=
-                  owner) {
-            return (ok: false, message: tr('未验证控制器监听地址或套接字归属，不会发送密钥'));
-          }
-          if (!_current) return (ok: false, message: tr('路由器已切换'));
+        if ((next.customPort != null &&
+                (next.customPort! < 1 || next.customPort! > 65535)) ||
+            next.customSecret.contains(RegExp(r'[\r\n]'))) {
+          return (ok: false, message: tr('控制器端口或密钥无效'));
         }
         await _disconnectMihomo();
         if (!_current) return (ok: false, message: tr('路由器已切换'));
@@ -805,9 +710,7 @@ class OpenClashController {
           jsonEncode(next.toJson()..remove('customSecret')),
         );
         _bumpStatus();
-        if (uci.running || next.hasOverride) {
-          await connectMihomo(forceReconnect: true);
-        }
+        if (serviceRunning) unawaited(connectMihomo(forceReconnect: true));
         return (
           ok: true,
           message: mihomoConnected ? tr('控制器连接设置已保存') : tr('控制器连接设置已保存（尚未连接）'),
@@ -820,18 +723,19 @@ class OpenClashController {
     OpenClashEndpointOverride? override,
   ]) {
     final ov = override ?? endpointOverride;
-    final profileHost =
-        store.activeProfile?.sshHost ?? _extractHost(store.host);
+    final profileHost = Uri.parse(_boundBase).host;
     final host = ov.customHost.trim().isNotEmpty
         ? _extractHost(ov.customHost)
         : profileHost;
-    final port = (ov.customPort != null && ov.customPort! > 0)
-        ? ov.customPort!
-        : (uci.cnPort > 0 ? uci.cnPort : 9090);
+    final parsedAddress = Uri.tryParse(ov.customHost.contains('://')
+        ? ov.customHost : 'http://${ov.customHost}');
+    final embeddedPort = parsedAddress?.hasPort == true ? parsedAddress!.port : null;
+    final port = ov.customPort ?? embeddedPort ??
+        plugin?.controller?.port ?? (uci.cnPort > 0 ? uci.cnPort : 9090);
     final secret = ov.customSecret.isNotEmpty
         ? ov.customSecret
         : uci.dashboardPassword;
-    return (host: host, port: port, secret: secret, https: ov.useHttps);
+    return (host: host, port: port, secret: secret, https: ov.useHttps || parsedAddress?.scheme == 'https');
   }
 
   static String _extractHost(String raw) {
@@ -887,7 +791,7 @@ class OpenClashController {
                 }
                 return;
               }
-              await _connectPlugin();
+              await connectMihomo(forceReconnect: true);
             } catch (error) {
               if (!_current || pluginEpoch != _uciEpoch) return;
               AppLogger.instance.failure('plugins.refresh', error);
@@ -925,9 +829,16 @@ class OpenClashController {
           final atEntry = entry.value == ManagementEntry.verifying;
           Future<OpenClashUciConfig> Function()? inventory;
           loadingConfigInventory = atEntry;
-          final rows = await client
+          final pendingRows = client
               .fetchInitRows(const {'openclash'})
               .catchError((_) => const <RouterService>[]);
+          final next = await client.fetchOpenClashUciConfig(
+            cachedServices: pendingRows,
+            onDeferredInventory: atEntry
+                ? (pending) => inventory = pending
+                : null,
+          );
+          final rows = await pendingRows;
           if (!_current || fetch != _uciEpoch) return;
           if (rows.isNotEmpty &&
               store.services.any((s) => s.name == 'openclash')) {
@@ -936,13 +847,6 @@ class OpenClashController {
                 if (current.name == 'openclash') rows.first else current,
             ];
           }
-          final next = await client.fetchOpenClashUciConfig(
-            cachedServices: rows,
-            onDeferredInventory: atEntry
-                ? (pending) => inventory = pending
-                : null,
-          );
-          if (!_current || fetch != _uciEpoch) return;
           if (entry.value != ManagementEntry.ready) {
             if (entry.value == ManagementEntry.denied ||
                 !canShowManagementShell(store) ||
@@ -1048,114 +952,16 @@ class OpenClashController {
         }
       });
 
+  /// OpenClash and the other workspaces share the transport, but the target
+  /// and credentials are always selected by the workspace's own plugin.
   Future<void> connectMihomo({
     bool forceReconnect = false,
     bool forceSshTunnel = false,
   }) => AppLogger.instance.trace('openclash.connectMihomo', () async {
     if (!_current || connectingMihomo) return;
-    if (isPlugin) return _connectPlugin();
-    _tunnelReconnect?.cancel();
-    _tunnelReconnect = null;
-    connectingMihomo = true;
-    mihomoError = null;
-    _bumpStatus();
-
-    final target = resolveTargetEndpoint();
-    final wantTunnel = forceSshTunnel || endpointOverride.preferSshTunnel;
-    if (!_boundRouter.isDemo && target.https) {
-      mihomoError = tr('尚未验证 TLS 控制器的独立证书，不会发送密钥');
-      await _disconnectMihomo(clearError: false);
-      return;
-    }
-    if (!_boundRouter.isDemo &&
-        (!_targetMatches(target.host, wantTunnel) || uci.owner == null)) {
-      mihomoError =
-          InternetAddress.tryParse(target.host) == null ||
-              InternetAddress.tryParse(Uri.parse(_boundBase).host) == null
-          ? tr('域名登录的控制器地址尚未绑定到已验证的路由器会话；请使用路由器 IP 登录')
-          : tr('无法确认 OpenClash 控制器归属');
-      await _disconnectMihomo(clearError: false);
-      return;
-    }
-    final directUrl = _formatEndpointUrl(
-      https: target.https,
-      host: target.host,
-      port: target.port,
-    );
-    final tunnelDead =
-        usingSshTunnel && (_sshTunnel == null || _sshTunnel!.isClosed);
-
-    if (forceReconnect ||
-        _mihomo == null ||
-        _mihomo!.isClosed ||
-        wantTunnel != usingSshTunnel ||
-        tunnelDead) {
-      final epoch = _connectionEpoch + 1;
-      await _disconnectMihomo(clearError: false, connecting: true);
-      if (!_current || epoch != _connectionEpoch) return;
-
-      try {
-        String effectiveUrl = directUrl;
-        final isDemo = store.activeDemoBackend != null;
-        if (isDemo) {
-          usingSshTunnel = false;
-          resolvedEndpointLabel = tr("测试模拟内核 · {0}", [target.port]);
-        } else if (wantTunnel) {
-          await _verifyTunnelTarget(target.host, target.port);
-          if (epoch != _connectionEpoch) return;
-          final profile = store.activeProfile;
-          if (profile == null) {
-            throw MihomoException(tr("未找到当前路由器配置，无法建立 SSH 隧道"));
-          }
-          SshLocalTunnel? created;
-          created = await store.sshService.openLocalTunnel(
-            profile,
-            remoteHost: '127.0.0.1',
-            remotePort: target.port,
-            onClosed: () {
-              final t = created;
-              if (t != null) _handleTunnelClosed(t);
-            },
-          );
-          if (!_current || epoch != _connectionEpoch) {
-            await created.close();
-            return;
-          }
-          _sshTunnel = created;
-          _tunnelReconnectAttempts = 0;
-          usingSshTunnel = true;
-          effectiveUrl = 'http://127.0.0.1:${created.localPort}';
-          resolvedEndpointLabel = tr("SSH 隧道 → 127.0.0.1:{0}", [target.port]);
-        } else {
-          usingSshTunnel = false;
-          resolvedEndpointLabel = _formatHostPort(target.host, target.port);
-        }
-        if (!_current) throw const MihomoException('路由器已切换');
-        _mihomo = _clientFactory(effectiveUrl, target.secret);
-        await _guard(
-          _mihomo!,
-          target.host,
-          target.port,
-          _sshTunnel,
-          watch: true,
-        );
-        if (!_current || epoch != _connectionEpoch) return;
-      } catch (e) {
-        if (!_current || epoch != _connectionEpoch) return;
-        mihomoError = e.toString();
-        await _disconnectMihomo(clearError: false);
-        return;
-      }
-    }
-
-    final client = _mihomo;
-    if (client != null && _live(client)) await _loadPanel(client);
-  });
-
-  Future<void> _connectPlugin() async {
-    if (!_current || connectingMihomo) return;
     final selected = plugin;
-    if (selected == null || !selected.hasController) {
+    final owner = isPlugin ? selected?.owner : uci.owner;
+    if (isPlugin && selected?.hasController != true) {
       await _disconnectMihomo();
       if (_current &&
           selected?.running == true &&
@@ -1165,80 +971,232 @@ class OpenClashController {
       }
       return;
     }
-    final epoch = _connectionEpoch + 1;
-    // All credentials, sockets and metrics belong to exactly one verified
-    // process/config/listener combination. Invalidate them before reconnecting.
-    await _disconnectMihomo(connecting: true);
-    if (!_current || _connectionEpoch != epoch) return;
-    _clientPlugin = selected;
-    bool current() => _connectionEpoch == epoch && pluginCurrent;
-    if (!_current || _connectionEpoch != epoch) return;
-    try {
-      final endpoint = selected.controller;
-      if (!current() || endpoint == null) {
-        throw const MihomoException('无法确认服务归属');
-      }
-      final demo = _boundRouter.demoBackend;
-      final MihomoClient client;
-      if (demo != null) {
-        client = demo.createPluginClient(selected.id);
-      } else {
-        final secret = await _boundRouter.pluginControllerSecret(
-          selected,
-          current,
-        );
-        if (!current()) throw const MihomoException('无法确认服务归属');
-        client = _clientFactory(endpoint.toString(), secret);
-      }
-      if (!current()) {
-        client.close();
-        return;
-      }
-      _mihomo = client;
-      if (demo == null) {
-        bool matches() =>
-            current() && _live(client) && client.baseUri == endpoint;
-        Future<void> check() async {
-          try {
-            await _boundRouter.checkPluginController(selected, matches);
-          } catch (_) {
-            if (identical(_mihomo, client) && _connectionEpoch == epoch) {
-              mihomoError = tr('无法确认服务归属');
-              await _disconnectMihomo(clearError: false);
-              if (_current) unawaited(store.refreshApps());
-            }
-            throw const MihomoException('无法确认服务归属');
-          }
-        }
+    final demo = _boundRouter.demoBackend;
+    if (demo == null && owner == null) {
+      mihomoError = tr('无法确认服务归属');
+      await _disconnectMihomo(clearError: false);
+      return;
+    }
+    final api = resolveTargetEndpoint();
+    final host = api.host;
+    final port = api.port;
+    final wantTunnel =
+        demo == null && (forceSshTunnel || endpointOverride.preferSshTunnel ||
+            (!forceReconnect && usingSshTunnel));
+    final active = _mihomo;
+    if (!forceReconnect &&
+        active != null &&
+        _live(active) &&
+        wantTunnel == usingSshTunnel &&
+        (!wantTunnel || _sshTunnel?.isClosed == false)) {
+      connectingMihomo = true;
+      mihomoError = null;
+      _bumpStatus();
+      await _loadPanel(active);
+      return;
+    }
 
-        // No requests, even reads, until the current root+argv+config+socket
-        // owner has been verified. Recheck before every subsequent operation.
-        await _authorizeController(client, check, watch: true);
-        if (!matches()) return;
+    final epoch = _connectionEpoch + 1;
+    await _disconnectMihomo(clearError: false, connecting: true);
+    if (!_current || epoch != _connectionEpoch) return;
+    _clientPlugin = selected;
+    mihomoError = null;
+    _bumpStatus();
+    try {
+      if (demo != null) {
+        _mihomo = selected == null
+            ? _clientFactory(
+                _formatEndpointUrl(https: false, host: host, port: port),
+                api.secret,
+              )
+            : demo.createPluginClient(selected.id);
+        resolvedEndpointLabel = tr("测试模拟内核 · {0}", [port]);
+      } else {
+        final remote = await _prepareController(
+          id: selected?.id ?? 'openclash',
+          owner: owner!,
+          host: host,
+          port: port,
+          secret: selected == null || endpointOverride.customSecret.isNotEmpty
+              ? api.secret : null,
+          https: api.https,
+          wantTunnel: wantTunnel,
+          epoch: epoch,
+          selected: selected,
+          attach: true,
+        ).timeout(const Duration(seconds: 14));
+        if (!_current || epoch != _connectionEpoch) return;
+        usingSshTunnel = wantTunnel;
+        resolvedEndpointLabel = wantTunnel
+            ? tr("SSH 隧道 → {0}", [_formatHostPort(remote.endpoint.host, port)])
+            : _formatHostPort(host, port);
       }
-      resolvedEndpointLabel = _formatHostPort(endpoint.host, endpoint.port);
-      await _loadPanel(client);
+      final client = _mihomo;
+      if (client != null && _live(client)) {
+        await _loadPanel(client, propagateFailure: true);
+        if (_live(client) && mihomoConnected) _tunnelReconnectAttempts = 0;
+      }
     } catch (error) {
       if (!_current || epoch != _connectionEpoch) return;
-      mihomoError = error is UbusException
-          ? tr(error.message)
-          : error is MihomoException
-          ? tr(error.message)
-          : tr('服务状态已变化或无操作权限，请刷新');
+      mihomoError = _controllerError(error);
+      final ssh = store.terminalProfile;
+      final retry = !wantTunnel && (ssh.password.isNotEmpty || ssh.hasPrivateKey) &&
+          (error is MihomoException && error.retryThroughSsh ||
+           error is UbusException && error.retryThroughSsh);
       await _disconnectMihomo(clearError: false);
-      if (_current) unawaited(store.refreshApps());
+      if (retry && _current && _connectionEpoch == epoch + 1) {
+        await connectMihomo(forceReconnect: true, forceSshTunnel: true);
+      }
+    }
+  });
+
+  String _controllerError(Object error) => switch (error) {
+    UbusException(:final message) => tr(message),
+    MihomoException(:final message) => tr(message),
+    TimeoutException() => tr('面板连接超时，请重试'),
+    _ => error.toString(),
+  };
+
+  Future<({MihomoClient client, SshLocalTunnel? tunnel, Uri endpoint})>
+  _prepareController({
+    required String id,
+    required ControllerOwner owner,
+    required String host,
+    required int port,
+    required String? secret,
+    required bool https,
+    required bool wantTunnel,
+    required int epoch,
+    PluginRuntime? selected,
+    bool attach = false,
+    bool Function()? stillTesting,
+  }) async {
+    if (https && !wantTunnel) {
+      throw const MihomoException('尚未验证 TLS 控制器的独立证书，不会发送密钥', retryThroughSsh: true);
+    }
+    if (port < 1 || port > 65535) {
+      throw const MihomoException('控制器端口或密钥无效');
+    }
+    final profile = wantTunnel ? store.terminalProfile : null;
+    final sshScope = profile == null
+        ? null
+        : RuntimeSshLease.scope(profile.copyWith(sshHostKeySha256: ''), '', '');
+    SshLocalTunnel? tunnel;
+    MihomoClient? opened;
+    bool current() =>
+        _current &&
+        (stillTesting?.call() ?? true) &&
+        epoch == _connectionEpoch &&
+        (selected == null ? uci.owner == owner :
+            attach ? pluginCurrent : plugin?.sameInstance(selected) == true) &&
+        (profile == null ||
+            (tunnel?.matchesProfile(store.terminalProfile) ??
+                (sshScope ==
+                    RuntimeSshLease.scope(
+                      store.terminalProfile.copyWith(sshHostKeySha256: ''),
+                      '',
+                      '',
+                    ))));
+    void requireCurrent() {
+      if (!current()) throw const MihomoException('路由器连接已切换，请重试');
+    }
+
+    requireCurrent();
+
+    final endpoint = await _boundRouter.verifiedControllerEndpoint(
+      id, owner, host, port, tunnel: wantTunnel,
+    );
+    requireCurrent();
+
+    Future<void> check(Set<ControllerPeer> peers) async {
+      try {
+        requireCurrent();
+        await _boundRouter.verifyControllerEndpoint(
+          id,
+          owner,
+          endpoint,
+          peers: peers,
+        );
+        requireCurrent();
+      } catch (error) {
+        final client = opened;
+        if (client != null) {
+          client.close();
+          if (!connectingMihomo &&
+              identical(client, _mihomo) && epoch == _connectionEpoch) {
+            mihomoError = _controllerError(error);
+            unawaited(_disconnectMihomo(clearError: false));
+          }
+        }
+        if (error is UbusException) {
+          throw MihomoException(error.message, retryThroughSsh: error.retryThroughSsh);
+        }
+        rethrow;
+      }
+    }
+
+    try {
+      if (profile != null) {
+        tunnel = await store.sshService.openLocalTunnel(
+          profile,
+          remoteHost: endpoint.host,
+          remotePort: endpoint.port,
+          verifyClient: _boundRouter.verifyRouterSsh,
+          verifyTarget: () => check(const {}),
+          onClosed: () {
+            final closed = tunnel;
+            if (closed != null) _handleTunnelClosed(closed);
+          },
+        );
+        requireCurrent();
+      }
+      final password =
+          secret ??
+          await _boundRouter.pluginControllerSecret(selected!, current);
+      requireCurrent();
+      final local = tunnel;
+      final client = opened = _clientFactory(
+        local == null
+            ? endpoint.toString()
+            : 'http://127.0.0.1:${local.localPort}',
+        password,
+      );
+      if (attach) {
+        _mihomo = client;
+        _sshTunnel = local;
+      }
+      _authorizeController(client, check, direct: local == null, watch: attach);
+      return (client: client, tunnel: local, endpoint: endpoint);
+    } catch (_) {
+      opened?.close();
+      await tunnel?.close();
+      rethrow;
     }
   }
 
-  Future<void> _loadPanel(MihomoClient client) async {
+  Future<T?> _optionalPanelApi<T>(Future<T> Function() request) async {
+    try {
+      return await request();
+    } on MihomoException catch (error) {
+      if (error.statusCode == 404 || error.statusCode == 405) return null;
+      rethrow;
+    }
+  }
+
+  Future<void> _loadPanel(MihomoClient client, {bool propagateFailure = false}) async {
     try {
       final results = await Future.wait<dynamic>([
-        client.getVersion(),
-        client.getConfigs(),
-      ]);
+        _optionalPanelApi(client.getVersion),
+        _optionalPanelApi(client.getConfigs),
+      ]).timeout(const Duration(seconds: 14));
       if (!_live(client)) return;
-      version = results[0] as MihomoVersion;
-      configs = results[1] as MihomoConfigs;
+      version = results[0] as MihomoVersion?;
+      final liveConfigs = results[1] as MihomoConfigs?;
+      if (version == null && liveConfigs == null) {
+        throw const MihomoException('控制器未提供兼容的面板接口');
+      }
+      hasLiveConfigs = liveConfigs != null;
+      configs = liveConfigs ?? const MihomoConfigs();
       if (!isPlugin) {
         store.openClash = store.openClash.copyWith(
           coreVersion: version?.version,
@@ -1271,91 +1229,78 @@ class OpenClashController {
         if (_activeTab == 3 || !rulesLoaded) refreshRules(silent: true),
       ]);
     } catch (e) {
-      if (!_live(client)) return;
-      mihomoError = e.toString();
+      if (propagateFailure) rethrow;
+      if (!_current || !identical(client, _mihomo)) return;
+      mihomoError = _controllerError(e);
       await _disconnectMihomo(clearError: false);
     }
   }
 
-  /// Tests a candidate Mihomo endpoint configuration without disturbing the live panel.
+  /// Tests a candidate without disturbing the live panel or sharing its token.
   Future<({bool ok, String message, int latencyMs})> testEndpoint(
     OpenClashEndpointOverride candidate,
   ) => AppLogger.instance.trace('openclash.testEndpoint', () async {
-    if (isPlugin) return (ok: false, message: tr('无法确认服务归属'), latencyMs: 0);
-    final target = resolveTargetEndpoint(candidate);
-    if (!_boundRouter.isDemo && target.https) {
-      return (ok: false, message: tr('尚未验证 TLS 控制器的独立证书，不会发送密钥'), latencyMs: 0);
-    }
-    if (!_boundRouter.isDemo &&
-        (InternetAddress.tryParse(target.host) == null ||
-            InternetAddress.tryParse(Uri.parse(_boundBase).host) == null)) {
-      return (
-        ok: false,
-        message: tr('域名登录的控制器地址尚未绑定到已验证的路由器会话；请使用路由器 IP 登录'),
-        latencyMs: 0,
-      );
-    }
-    if (!_current ||
-        (!_boundRouter.isDemo &&
-            (!_targetMatches(target.host, candidate.preferSshTunnel) ||
-                uci.owner == null))) {
-      return (ok: false, message: tr('无法确认 OpenClash 控制器归属'), latencyMs: 0);
-    }
     final sw = Stopwatch()..start();
     SshLocalTunnel? tunnel;
     MihomoClient? probe;
+    var testing = true;
+    final target = resolveTargetEndpoint(candidate);
     try {
-      String url;
-      if (store.activeDemoBackend != null) {
-        url = _formatEndpointUrl(
-          https: false,
-          host: 'demo.mywrt.local',
-          port: target.port,
+      if (!_current) throw const MihomoException('无法确认服务归属');
+      final selected = plugin;
+      if (_boundRouter.isDemo) {
+        probe = selected != null ? _boundRouter.demoBackend!.createPluginClient(selected.id) :
+            _clientFactory(
+          _formatEndpointUrl(
+            https: false,
+            host: 'demo.mywrt.local',
+            port: target.port,
+          ),
+          target.secret,
         );
-      } else if (candidate.preferSshTunnel) {
-        await _verifyTunnelTarget(target.host, target.port);
-        final profile = store.activeProfile;
-        if (profile == null) {
-          return (ok: false, message: tr("缺少路由器 SSH 配置"), latencyMs: 0);
-        }
-        tunnel = await store.sshService.openLocalTunnel(
-          profile,
-          remoteHost: '127.0.0.1',
-          remotePort: target.port,
-        );
-        url = 'http://127.0.0.1:${tunnel.localPort}';
       } else {
-        url = _formatEndpointUrl(
-          https: target.https,
+        final owner = isPlugin ? selected?.owner : uci.owner;
+        if (owner == null) throw const MihomoException('无法确认服务归属');
+        final prepared = await _prepareController(
+          id: selected?.id ?? 'openclash',
+          owner: owner,
           host: target.host,
           port: target.port,
-        );
+          secret: selected == null || candidate.customSecret.isNotEmpty
+              ? target.secret : null,
+          https: target.https,
+          wantTunnel: candidate.preferSshTunnel,
+          epoch: _connectionEpoch,
+          selected: selected,
+          stillTesting: () => testing,
+        ).timeout(const Duration(seconds: 14));
+        probe = prepared.client;
+        tunnel = prepared.tunnel;
       }
-      if (!_current) throw const MihomoException('路由器已切换');
-      probe = _clientFactory(url, target.secret);
-      await _guard(probe, target.host, target.port, tunnel);
-      final ver = await probe.getVersion();
-      sw.stop();
+      final liveProbe = probe;
+      final ver = await _optionalPanelApi(liveProbe.getVersion)
+          .timeout(const Duration(seconds: 12));
+      if (ver == null && await _optionalPanelApi(liveProbe.getConfigs)
+          .timeout(const Duration(seconds: 12)) == null) {
+        throw const MihomoException('控制器未提供兼容的面板接口');
+      }
+      final elapsed = sw.elapsedMilliseconds;
       final via = candidate.preferSshTunnel
           ? tr("SSH 隧道")
           : _formatHostPort(target.host, target.port);
       return (
         ok: true,
-        message: tr("连接成功 ({0}) · {1} · {2}ms", [
-          via,
-          ver.version,
-          sw.elapsedMilliseconds,
-        ]),
-        latencyMs: sw.elapsedMilliseconds,
+        message: tr("连接成功 ({0}) · {1} · {2}ms", [via, ver?.version ?? panelTitle, elapsed]),
+        latencyMs: elapsed,
       );
     } catch (e) {
-      sw.stop();
       return (
         ok: false,
-        message: e.toString(),
+        message: _controllerError(e),
         latencyMs: sw.elapsedMilliseconds,
       );
     } finally {
+      testing = false;
       probe?.close();
       await tunnel?.close();
     }
@@ -1397,12 +1342,15 @@ class OpenClashController {
     mihomoConnected = false;
     version = null;
     configs = const MihomoConfigs();
+    hasLiveConfigs = false;
     _modePending = false;
     resolvedEndpointLabel = '';
     proxies = const {};
     proxyProviders = const [];
     _nodeProviders.clear();
     _rootProxyNames.clear();
+    loadingProxies = false;
+    _pendingDelays.clear();
     selectedGroupName = null;
     for (final value in _delayNotifiers.values) {
       value.value = null;
@@ -1443,8 +1391,12 @@ class OpenClashController {
     if (_disposed || _activeTab == index) return;
     _activeTab = index;
     _syncWebSocketsForActiveTab();
-    if (index == 1 && proxies.isEmpty && mihomoConnected) {
-      unawaited(refreshProxies());
+    if (index == 1 && mihomoConnected) {
+      if (proxies.isEmpty && !loadingProxies) {
+        unawaited(refreshProxies());
+      } else {
+        _fillSelectedDelays();
+      }
     } else if (index == 3 && !rulesLoaded && mihomoConnected) {
       unawaited(refreshRules());
     } else if (index == 4 && logSourceIndex == 1 && openClashRunLog.isEmpty) {
@@ -1470,6 +1422,7 @@ class OpenClashController {
       _stopAllSockets();
     } else {
       _syncWebSocketsForActiveTab();
+      _fillSelectedDelays();
     }
   }
 
@@ -2328,11 +2281,13 @@ class OpenClashController {
         _delayNotifiers.remove(k)?.dispose();
       }
       _ensureSelectedGroupValid();
+      _fillSelectedDelays();
     } catch (e) {
+      if (!_live(client)) return;
       mihomoError = e.toString();
       _bumpStatus();
     } finally {
-      loadingProxies = false;
+      if (identical(client, _mihomo)) loadingProxies = false;
       if (showIndicator) _pushBusy(false);
       _bumpProxies();
     }
@@ -2551,6 +2506,59 @@ class OpenClashController {
     }
   });
 
+  // Many groups can share a single selected leaf. Retain real controller
+  // history, and fill only missing measurements while the proxy tab is active.
+  final _pendingDelays = <String>{};
+  int _delayWorkers = 0;
+
+  void _fillSelectedDelays() {
+    final client = _mihomo;
+    if (client == null || !_live(client) || !mihomoConnected ||
+        _activeTab != 1 || _appPaused) {
+      return;
+    }
+    _pendingDelays.clear();
+    for (final group in orderedGroups) {
+      final name = resolveGroupChain(group.name).last;
+      final leaf = proxies[name];
+      if (leaf == null || leaf.isGroup || leaf.isBuiltin ||
+          leaf.latestDelay != null || _delayNotifiers[name]?.value != null ||
+          testingNodes.value.contains(name)) {
+        continue;
+      }
+      _pendingDelays.add(name);
+    }
+    while (_delayWorkers < 2 && _pendingDelays.isNotEmpty) {
+      unawaited(_measureSelected(client));
+    }
+  }
+
+  Future<void> _measureSelected(MihomoClient client) async {
+    _delayWorkers++;
+    try {
+      while (_pendingDelays.isNotEmpty && _live(client) &&
+          _activeTab == 1 && !_appPaused) {
+        final name = _pendingDelays.first;
+        _pendingDelays.remove(name);
+        if (proxies[name]?.latestDelay != null ||
+            testingNodes.value.contains(name)) {
+          continue;
+        }
+        try {
+          await testSingleProxyDelay(name);
+        } catch (error) {
+          if (!_live(client)) return;
+          AppLogger.instance.failure('openclash.autoDelay', error);
+        }
+      }
+    } finally {
+      _delayWorkers--;
+      if (!_live(client) && !_disposed && _pendingDelays.isNotEmpty) {
+        _fillSelectedDelays();
+      }
+    }
+  }
+
   Future<int> testSingleProxyDelay(
     String proxyName, {
     String? overrideTestUrl,
@@ -2585,7 +2593,7 @@ class OpenClashController {
       }
       return delay;
     } finally {
-      if (!_disposed) {
+      if (_live(client)) {
         final s = Set<String>.of(testingNodes.value)..remove(proxyName);
         testingNodes.value = s;
       }
@@ -3259,7 +3267,7 @@ class OpenClashController {
         if (_current) {
           // Store refreshes service state after the command, so a restarted
           // process must pass the full ownership gate again.
-          await _connectPlugin();
+          await connectMihomo(forceReconnect: true);
         }
         return res;
       } finally {

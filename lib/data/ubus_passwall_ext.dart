@@ -55,7 +55,9 @@ extension UbusPassWallExtensions on UbusClient {
   Future<PassWallConfig> fetchPassWallConfig({String? backend}) => AppLogger.instance.trace('passwall.fetchPassWallConfig', () async {
     List<RouterService> services = const [];
     try {
-      services = await fetchServices();
+      services = await fetchInitRows(
+        const {'passwall', 'passwall2'},
+      );
     } catch (_) {}
 
     final targetBackend =
@@ -68,13 +70,13 @@ extension UbusPassWallExtensions on UbusClient {
       }
     }
 
-    final values = await tryUciGet(targetBackend);
-    final version = await _detectPassWallVersion(targetBackend);
+    final values = tryUciGet(targetBackend);
+    final version = _detectPassWallVersion(targetBackend);
     return _parseConfigFromUci(
       backend: targetBackend,
-      values: values,
+      values: await values,
       svc: svc,
-      version: version,
+      version: await version,
     );
   });
 

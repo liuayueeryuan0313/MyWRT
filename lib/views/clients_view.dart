@@ -1,8 +1,10 @@
+import 'dart:ui' show ImageFilter;
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart' as ui;
+import 'package:prism_ui/ios_control.dart' show IOSControl;
 import 'package:prism_ui/prism_ui.dart' as ui;
 
 import '../data/format_utils.dart';
@@ -325,7 +327,6 @@ final class _GroupedClientRowSlot extends _GroupedClientSlot {
 }
 
 class _ClientsViewState extends State<ClientsView> {
-  bool _todayPeriod = false;
   late TabVisibilityListenable _viewListenable;
 
   TabVisibilityListenable _createListenable() => TabVisibilityListenable(
@@ -451,7 +452,6 @@ class _ClientsViewState extends State<ClientsView> {
             ],
           );
         }
-        final periodLabel = FormatUtils.accountingPeriodLabel(snap?.accounting.period);
         final statusFilter = store.clientStatusFilter;
         final accessFilter = store.clientAccessFilter;
         final categoryFilter = store.clientCategoryFilter;
@@ -465,13 +465,13 @@ class _ClientsViewState extends State<ClientsView> {
             online: true,
             sortBy: sortBy,
             descending: sortDesc,
-            todayPeriod: _todayPeriod,
+            todayPeriod: false,
           );
           final offlineItems = store.buildClientItems(
             online: false,
             sortBy: sortBy,
             descending: sortDesc,
-            todayPeriod: _todayPeriod,
+            todayPeriod: false,
           );
           allItems = [...onlineItems, ...offlineItems];
         } else {
@@ -479,7 +479,7 @@ class _ClientsViewState extends State<ClientsView> {
             online: statusFilter != 'offline',
             sortBy: sortBy,
             descending: sortDesc,
-            todayPeriod: _todayPeriod,
+            todayPeriod: false,
           );
         }
 
@@ -571,99 +571,112 @@ class _ClientsViewState extends State<ClientsView> {
           controller: widget.controller,
           keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           slivers: [
+            PinnedHeaderSliver(
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  // End the Android blur behind the opaque part of the fade.
+                  // FloatingHeader already provides progressive blur on iOS.
+                  if (!IOSControl.enabled)
+                    Positioned.fill(
+                      bottom: 12,
+                      child: IgnorePointer(
+                        child: ClipRect(
+                          child: BackdropFilter(
+                            filter: ImageFilter.blur(sigmaX: 4, sigmaY: 4),
+                            child: const SizedBox.expand(),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ui.FloatingHeader(
+                    backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
+                    fadeStart: 0.92,
+                    overhang: 22,
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(16, topPad + 8, 16, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        spacing: 10,
+                        children: [
+                          ui.SegmentedControl<String>(
+                            value: statusFilter == 'all'
+                                ? 'online'
+                                : statusFilter,
+                            segments: [
+                              ('online', tr("在线 {0}", [onlineCount])),
+                              ('offline', tr("离线 {0}", [offlineCount])),
+                            ],
+                            onChanged: (v) {
+                              dismissKeyboardFocus();
+                              store.setClientStatusFilter(v);
+                            },
+                          ),
+                          // Device Category quick filter & grouping strip
+                          if (orderedCategories.isNotEmpty)
+                            SizedBox(
+                              height: 36,
+                              child: ListView(
+                                scrollDirection: Axis.horizontal,
+                                children: [
+                                  _DeviceCategoryPill(
+                                    label: tr("分组"),
+                                    glyph: AppIcons.grid,
+                                    accent: cs.primary,
+                                    selected: groupByCategory,
+                                    onTap: () {
+                                      dismissKeyboardFocus();
+                                      store.setClientGroupByCategory(
+                                        !groupByCategory,
+                                      );
+                                    },
+                                  ),
+                                  const SizedBox(width: 6),
+                                  _DeviceCategoryPill(
+                                    label: tr("全部 {0}", [baseMatched.length]),
+                                    selected: categoryFilter == 'all',
+                                    accent: cs.primary,
+                                    onTap: () {
+                                      dismissKeyboardFocus();
+                                      store.setClientCategoryFilter('all');
+                                    },
+                                  ),
+                                  for (final cat in orderedCategories) ...[
+                                    const SizedBox(width: 6),
+                                    _DeviceCategoryPill(
+                                      label:
+                                          '${FormatUtils.deviceCategoryLabel(cat)} ${bucketsByCategory[cat]?.length ?? 0}',
+                                      glyph: AppIcons.forDeviceCategory(cat),
+                                      accent: AppIcons.colorForDeviceCategory(
+                                        cat,
+                                        cs,
+                                      ),
+                                      selected: categoryFilter == cat,
+                                      onTap: () {
+                                        dismissKeyboardFocus();
+                                        store.setClientCategoryFilter(
+                                          categoryFilter == cat ? 'all' : cat,
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
             SliverPadding(
-              padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 12),
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
               sliver: SliverToBoxAdapter(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   spacing: 10,
                   children: [
-                      Row(
-                        spacing: 8,
-                        children: [
-                          Expanded(
-                            flex: 3,
-                            child: ui.SegmentedControl<String>(
-                              value: statusFilter == 'all'
-                                  ? 'online'
-                                  : statusFilter,
-                              segments: [
-                                ('online', tr("在线 {0}", [onlineCount])),
-                                ('offline', tr("离线 {0}", [offlineCount])),
-                              ],
-                              onChanged: (v) {
-                                dismissKeyboardFocus();
-                                store.setClientStatusFilter(v);
-                              },
-                            ),
-                          ),
-                          Expanded(
-                            flex: 2,
-                            child: ui.SegmentedControl<bool>(
-                              value: _todayPeriod,
-                              segments: [
-                                (true, tr("今日")),
-                                (false, periodLabel),
-                              ],
-                              onChanged: (v) {
-                                dismissKeyboardFocus();
-                                setState(() => _todayPeriod = v);
-                              },
-                            ),
-                          ),
-                        ],
-                      ),
-                      // Device Category quick filter & grouping strip
-                      if (orderedCategories.isNotEmpty)
-                        SizedBox(
-                          height: 36,
-                          child: ListView(
-                            scrollDirection: Axis.horizontal,
-                            children: [
-                              _DeviceCategoryPill(
-                                label: tr("分组"),
-                                glyph: AppIcons.grid,
-                                accent: cs.primary,
-                                selected: groupByCategory,
-                                onTap: () {
-                                  dismissKeyboardFocus();
-                                  store.setClientGroupByCategory(
-                                    !groupByCategory,
-                                  );
-                                },
-                              ),
-                              const SizedBox(width: 6),
-                              _DeviceCategoryPill(
-                                label: tr("全部 {0}", [baseMatched.length]),
-                                selected: categoryFilter == 'all',
-                                accent: cs.primary,
-                                onTap: () {
-                                  dismissKeyboardFocus();
-                                  store.setClientCategoryFilter('all');
-                                },
-                              ),
-                              for (final cat in orderedCategories) ...[
-                                const SizedBox(width: 6),
-                                _DeviceCategoryPill(
-                                  label:
-                                      '${FormatUtils.deviceCategoryLabel(cat)} ${bucketsByCategory[cat]?.length ?? 0}',
-                                  glyph: AppIcons.forDeviceCategory(cat),
-                                  accent: AppIcons.colorForDeviceCategory(
-                                    cat,
-                                    cs,
-                                  ),
-                                  selected: categoryFilter == cat,
-                                  onTap: () {
-                                    dismissKeyboardFocus();
-                                    store.setClientCategoryFilter(
-                                      categoryFilter == cat ? 'all' : cat,
-                                    );
-                                  },
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
                       if (accessFilter != 'all' ||
                           statusFilter == 'all' ||
                           categoryFilter != 'all' ||
@@ -919,7 +932,6 @@ class _ClientsViewState extends State<ClientsView> {
       child: _ClientRow(
         item: item,
         iconKey: iconKey,
-        todayMode: _todayPeriod,
         nowSec: nowSec,
         onTap: () => _openDetail(item),
       ),
@@ -982,14 +994,12 @@ class _ClientRow extends StatelessWidget {
   const _ClientRow({
     required this.item,
     this.iconKey,
-    required this.todayMode,
     required this.nowSec,
     required this.onTap,
   });
 
   final ClientDisplayItem item;
   final String? iconKey;
-  final bool todayMode;
   final int nowSec;
   final VoidCallback onTap;
 
@@ -999,7 +1009,7 @@ class _ClientRow extends StatelessWidget {
     final c = item.client;
     final resolvedIconKey = iconKey ?? FormatUtils.resolveDeviceIconKey(c);
     final catColor = AppIcons.colorForDeviceCategory(resolvedIconKey, cs);
-    final totals = todayMode ? item.todayTotals : item.periodTotals;
+    final totals = item.periodTotals;
 
     return DashboardCard(
       radius: 22,

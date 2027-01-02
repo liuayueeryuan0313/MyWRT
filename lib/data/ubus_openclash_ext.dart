@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -20,28 +21,23 @@ extension UbusOpenClashExtensions on UbusClient {
   /// Fetches full OpenClash UCI config, YAML profile list, subscriptions, and
   /// service running status directly over `/ubus`.
   Future<OpenClashUciConfig> fetchOpenClashUciConfig({
-    List<RouterService>? cachedServices,
+    FutureOr<List<RouterService>>? cachedServices,
     void Function(Future<OpenClashUciConfig> Function() load)?
     onDeferredInventory,
   }) => AppLogger.instance.trace(
     'openclash.uci.fetchOpenClashUciConfig',
     () async {
-      final svcs =
-          cachedServices ??
-          await fetchInitRows(const {'openclash'})
-              .catchError((_) => const <RouterService>[]);
-      RouterService? oc;
-      for (final s in svcs) {
-        if (s.name == 'openclash') {
-          oc = s;
-          break;
-        }
-      }
-
-      final uciAllFuture = tryUciGet('openclash');
-      final stateFuture = isDemo ? null : openClashState(oc);
-
-      final uciAll = await uciAllFuture;
+      // The service row is only needed to distinguish stopped from unknown.
+      // Start all three reads together, but require the full proof before use.
+      final row = Future<List<RouterService>>.value(
+        cachedServices ?? fetchInitRows(const {'openclash'}),
+      ).then(
+        (rows) => rows.where((s) => s.name == 'openclash').firstOrNull,
+        onError: (Object _) => null,
+      );
+      final stateFuture = isDemo ? null : openClashState(row);
+      final uciAll = await readProxyUci('openclash');
+      final oc = await row;
 
       if (oc == null && uciAll.isEmpty) {
         return const OpenClashUciConfig(installed: false);

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:maofan_router/data/prefs_store.dart';
@@ -30,6 +31,25 @@ class _TestPrefs extends PrefsStore {
 
 void main() {
   final ios = TargetPlatformVariant.only(TargetPlatform.iOS);
+
+  testWidgets('iOS diagnostic export uses Files and allows retry after cancellation', (tester) async {
+    const channel = MethodChannel('maofan_router/prefs');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var cancel = true;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return !cancel;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final prefs = PrefsStore();
+    Future<String> save() => prefs.saveDiagnostic('/tmp/MyWRT_42.log', 'MyWRT_42.log');
+    await expectLater(save(), throwsStateError);
+    cancel = false;
+    expect(await save(), 'MyWRT_42.log');
+    expect(calls.map((call) => call.method), ['saveFile', 'saveFile']);
+    expect(calls.last.arguments['fileName'], 'MyWRT_42.log');
+  }, variant: ios);
 
   testWidgets('iPhone login opens the offline router with safe area insets', (
     tester,
@@ -151,7 +171,7 @@ void main() {
 
     await tester.pumpWidget(MaofanRouterApp(store: store));
     Navigator.of(tester.element(find.byType(LoginView))).push(
-      PageRouteBuilder<void>(pageBuilder: (_, _, _) => AboutPage(store: store)),
+      PageRouteBuilder<void>(pageBuilder: (_, _, _) => AppSettingsPage(store: store)),
     );
     await tester.pumpAndSettle();
     expect(find.text('检查更新'), findsOneWidget);
@@ -160,12 +180,7 @@ void main() {
     expect(find.text('该版本暂未提供 iOS 安装包。'), findsOneWidget);
     expect(find.text('下载 IPA'), findsNothing);
     expect(find.text('前往下载'), findsNothing);
-    await tester.ensureVisible(find.text('发布页'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('发布页'));
-    await tester.pump();
-    expect(prefs.openedUrls, [_releasePage]);
-
+    expect(find.text('发布页'), findsNothing);
     await tester.ensureVisible(find.text('立即检查'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('立即检查'));
@@ -190,7 +205,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('下载 IPA'));
     await tester.pump();
-    expect(prefs.openedUrls, [_releasePage, _ipa]);
+    expect(prefs.openedUrls, isEmpty);
+    expect(find.text('下载或校验失败'), findsOneWidget);
 
     fail = true;
     final result = await store.checkAppUpdate();

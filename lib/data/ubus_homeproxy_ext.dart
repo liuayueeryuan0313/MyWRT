@@ -104,7 +104,7 @@ extension UbusHomeProxyExtensions on UbusClient {
               running: previous.running,
             ),
           ])
-        : fetchServices().catchError((_) => const <RouterService>[]);
+        : fetchInitRows(const {_uciConfig}).catchError((_) => const <RouterService>[]);
     final valuesFuture = tryUciGet(_uciConfig);
     final instFuture = reuseStatic
         ? _fetchHomeProxyInstanceState()

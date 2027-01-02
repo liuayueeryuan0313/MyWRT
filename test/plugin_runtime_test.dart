@@ -78,13 +78,14 @@ class _RouterFixture {
             final args = arguments['params'] as List<dynamic>;
             final command = arguments['command'];
             if (command == '/bin/sh' &&
-                args.length == 2 &&
+                args.length == 4 &&
                 args[0] == '-c' &&
                 (args[1] as String).contains('for s in nikki nikkic momo')) {
               reply = {'code': 0, 'stdout': '${running.keys.join('\n')}\ndone'};
             } else if (command == '/bin/sh' &&
                 args.length == 4 &&
-                args[2] == 'mywrt') {
+                args[2] == 'mywrt' &&
+                !(args.last as String).endsWith('-secret')) {
               final probe = probes[args[3]] ?? (1, '');
               reply = {'code': probe.$1, 'stdout': probe.$2};
             } else {
@@ -114,6 +115,77 @@ class _RouterFixture {
 }
 
 void main() {
+  test('domain aliases resolve only to owned listeners; a connected peer needs its own socket proof', () async {
+    final fixture = _RouterFixture()
+      ..running['openclash'] = true
+      ..probes['openclash'] = (
+        0,
+        _evidence(
+          100,
+          9090,
+          1000,
+        ).replaceAll(_router, '127.0.0.1').replaceAll('020200C0', '0100007F'),
+      );
+    final client = await fixture.connect(host: 'router.example');
+    final owner = (await client.openClashState(fixture.services.single)).owner!;
+    final endpoint = await client.verifiedControllerEndpoint(
+      'openclash',
+      owner,
+      'localhost',
+      9090,
+      tunnel: false,
+    );
+    expect(endpoint, Uri.parse('http://127.0.0.1:9090'));
+    await expectLater(
+      client.verifiedControllerEndpoint(
+        'openclash',
+        owner,
+        _router,
+        9090,
+        tunnel: false,
+      ),
+      throwsA(isA<UbusException>()),
+    );
+    expect(
+      await client.verifiedControllerEndpoint(
+        'openclash',
+        owner,
+        'ignored.example',
+        9090,
+        tunnel: true,
+      ),
+      endpoint,
+    );
+    final peer = (
+      localAddresses: {InternetAddress.loopbackIPv4},
+      localPort: 49152,
+      remoteAddress: InternetAddress.loopbackIPv4,
+      remotePort: 9090,
+    );
+    await expectLater(
+      client.verifyControllerEndpoint(
+        'openclash',
+        owner,
+        endpoint,
+        peers: {peer},
+      ),
+      throwsA(isA<UbusException>()),
+    );
+    fixture.probes['openclash'] = (
+      0,
+      fixture.probes['openclash']!.$2.replaceFirst(
+        'done',
+        'peer 0100007F:2382/0100007F:C000\ndone',
+      ),
+    );
+    await client.verifyControllerEndpoint(
+      'openclash',
+      owner,
+      endpoint,
+      peers: {peer},
+    );
+  });
+
   test(
     'MoMo secret preserves exact JSON string and failed read is not empty',
     () async {
@@ -137,32 +209,29 @@ void main() {
     },
   );
 
-  test(
-    'unbound hostname and unverified TLS have explicit unavailable state',
-    () async {
-      final fixture = _RouterFixture()
-        ..running['nikki'] = true
-        ..probes['nikki'] = (0, _evidence(100, 9090, 1000));
-      final named = await fixture.connect(host: 'router.lan');
-      final state = (await named.pluginStates(fixture.services)).single;
-      expect(state.manageable, isTrue);
-      expect(state.hasController, isFalse);
-      expect(state.message, contains('域名'));
-      fixture.probes['nikki'] = (
-        0,
-        _evidence(
-          100,
-          9090,
-          1000,
-        ).replaceFirst('listen $_router:9090', 'unsupported tls'),
-      );
-      final numeric = await fixture.connect();
-      final tls = (await numeric.pluginStates(fixture.services)).single;
-      expect(tls.manageable, isTrue);
-      expect(tls.hasController, isFalse);
-      expect(tls.message, contains('TLS'));
-    },
-  );
+  test('a LuCI alias does not hide a verified local controller, but TLS-only remains unavailable', () async {
+    final fixture = _RouterFixture()
+      ..running['nikki'] = true
+      ..probes['nikki'] = (0, _evidence(100, 9090, 1000));
+    final named = await fixture.connect(host: 'router.lan');
+    final state = (await named.pluginStates(fixture.services)).single;
+    expect(state.manageable, isTrue);
+    expect(state.hasController, isTrue);
+    expect(state.controller?.host, _router);
+    fixture.probes['nikki'] = (
+      0,
+      _evidence(
+        100,
+        9090,
+        1000,
+      ).replaceFirst('listen $_router:9090', 'unsupported tls'),
+    );
+    final numeric = await fixture.connect();
+    final tls = (await numeric.pluginStates(fixture.services)).single;
+    expect(tls.manageable, isTrue);
+    expect(tls.hasController, isFalse);
+    expect(tls.message, contains('TLS'));
+  });
 
   test(
     'OpenClash apply reload revalidates new owner, without a second restart',
@@ -275,6 +344,39 @@ void main() {
     },
   );
 
+  test('a verified listener on a different interface permits SSH only for its owner and port', () async {
+    final fixture = _RouterFixture()
+      ..running['nikki'] = true
+      ..probes['nikki'] = (
+        0,
+        _evidence(100, 9090, 1000)
+            .replaceAll(_router, '127.0.0.1')
+            .replaceAll('020200C0', '0100007F')
+            .replaceFirst('done', 'local $_router\ntcp 020200C0:2382 2000\ndone'),
+      );
+    final client = await fixture.connect();
+    final state = (await client.pluginStates(fixture.services)).single;
+    final owner = state.owner!;
+    Future<Uri> resolve(int port, {bool tunnel = false}) =>
+        client.verifiedControllerEndpoint(
+          state.id, owner, _router, port, tunnel: tunnel,
+        );
+    Matcher failsWithRetry(bool retry) => throwsA(
+      isA<UbusException>().having((e) => e.retryThroughSsh, 'SSH retry', retry),
+    );
+
+    await expectLater(resolve(9090), failsWithRetry(true));
+    expect(await resolve(9090, tunnel: true), Uri.parse('http://127.0.0.1:9090'));
+    await expectLater(resolve(9091), failsWithRetry(false));
+    fixture.probes['nikki'] = (
+      0,
+      fixture.probes['nikki']!.$2.replaceFirst('done', 'tcp 0100007F:2382 2001\ndone'),
+    );
+    await expectLater(resolve(9090), failsWithRetry(false));
+    await expectLater(resolve(9090, tunnel: true), failsWithRetry(false));
+    expect(fixture.secretReads, 0);
+  });
+
   test('same-port conflicting listener is not a verified controller', () async {
     final fixture = _RouterFixture()
       ..running['nikki'] = true
@@ -284,13 +386,27 @@ void main() {
           100,
           9090,
           1000,
-        ).replaceFirst('done', 'tcp 0100007F:2382 2000\ndone'),
+        ).replaceFirst('done', 'tcp 00000000:2382 2000\ndone'),
       );
     final client = await fixture.connect();
     expect(
       (await client.pluginStates(fixture.services)).single.hasController,
       isFalse,
     );
+  });
+
+  test('a foreign listener on a different address does not block the owned endpoint', () async {
+    final fixture = _RouterFixture()
+      ..running['nikki'] = true
+      ..probes['nikki'] = (
+        0,
+        _evidence(100, 9090, 1000)
+            .replaceFirst('done', 'tcp 0100007F:2382 2000\ndone'),
+      );
+    final client = await fixture.connect();
+    final state = (await client.pluginStates(fixture.services)).single;
+    expect(state.controller, Uri.parse('http://192.0.2.2:9090'));
+    await client.verifyControllerEndpoint(state.id, state.owner!, state.controller!);
   });
 
   test(
@@ -340,7 +456,11 @@ void main() {
         _evidence(200, 9090, 2000, mark: 'hash-8-${'b' * 64}'),
       );
       await expectLater(
-        client.checkPluginController(state, () => true),
+        client.verifyControllerEndpoint(
+          state.id,
+          state.owner!,
+          state.controller!,
+        ),
         throwsA(isA<UbusException>()),
       );
       await expectLater(
@@ -364,6 +484,7 @@ void main() {
     expect(selected.core, 'Concord');
     expect(selected.id, 'nikkic');
     expect(selected.hasController, isTrue);
+    expect((await client.verifyPlugin(selected)).id, 'nikkic');
     fixture.running['nikki'] = true;
     fixture.probes['nikki'] = (0, _evidence(100, 9091, 1000));
     final conflicted = (await client.pluginStates(fixture.services)).single;
@@ -371,6 +492,7 @@ void main() {
     expect(conflicted.conflict, isTrue);
     expect(conflicted.manageable, isFalse);
     expect(conflicted.hasController, isFalse);
+    await expectLater(client.verifyPlugin(selected), throwsA(isA<UbusException>()));
   });
 
   // Run the actual embedded shell probe against a synthetic procfs. Mock just
@@ -379,13 +501,14 @@ void main() {
   final shell = Platform.isWindows
       ? r'C:\Program Files\Git\bin\bash.exe'
       : '/bin/sh';
-  for (final service in ['nikki', 'momo']) {
+  for (final service in ['nikki', 'momo', 'openclash']) {
     test('shell probe verifies $service without stat', () async {
       final source = File('lib/data/plugin_runtime.dart').readAsStringSync();
       final probe = RegExp(r"const _inspect = r'''([\s\S]*?)''';")
           .firstMatch(source)!
           .group(1)!;
       final normalized = probe
+          .replaceAll('command -v ruby', 'command -v mywrt_missing_ruby')
           .replaceAll('/proc/', r'$fixture/proc/')
           .replaceAll('/etc/', r'$fixture/etc/')
           .replaceAll('/usr/', r'$fixture/usr/')
@@ -400,10 +523,19 @@ void main() {
         file.writeAsStringSync(data);
       }
 
-      final core = service == 'nikki' ? 'mihomo' : 'sing-box';
-      final actual = service == 'nikki'
-          ? 'usr/libexec/mihomo'
-          : 'usr/bin/sing-box';
+      final core = switch (service) {
+        'nikki' => 'mihomo',
+        'openclash' => 'clash_meta',
+        _ => 'sing-box',
+      };
+      final actual = switch (service) {
+        'nikki' => 'usr/libexec/mihomo',
+        'openclash' => 'etc/openclash/core/clash_meta',
+        _ => 'usr/bin/sing-box',
+      };
+      final configPath = service == 'momo'
+          ? 'etc/momo/run/config.json'
+          : 'etc/$service/run/config.yaml';
       write('etc/init.d/$service', '#!/bin/sh\nexit 0\n');
       write('etc/config/$service', 'config $service\n');
       write('usr/bin/$core', '#!/bin/sh\nexit 0\n');
@@ -417,16 +549,24 @@ void main() {
       );
       write(
         'proc/555/cmdline',
-        '$fixture/usr/bin/$core\u0000-d\u0000$fixture/etc/$service/run\u0000${service == 'momo' ? 'run\u0000' : ''}',
+        service == 'openclash'
+            ? '$fixture/$actual\u0000-d\u0000$fixture/etc/openclash\u0000-f\u0000$fixture/$configPath\u0000'
+            : '$fixture/usr/bin/$core\u0000-d\u0000$fixture/etc/$service/run\u0000${service == 'momo' ? 'run\u0000' : ''}',
       );
+      if (service == 'openclash') {
+        write('proc/556/comm', '$core\n');
+        write('proc/556/status', 'PPid:\t1\n');
+        write('proc/556/cmdline', '$fixture/$actual\u0000-v\u0000');
+        Directory('${dir.path}/proc/556/fd').createSync(recursive: true);
+      }
       Directory('${dir.path}/proc/555/fd').createSync(recursive: true);
       write(
         'proc/net/tcp',
         '0: 020200C0:2382 00000000:0000 0A 00:00 00:00 00 0 0 2222\n',
       );
       write(
-        'etc/$service/run/${service == 'nikki' ? 'config.yaml' : 'config.json'}',
-        service == 'nikki'
+        configPath,
+        service != 'momo'
             ? 'external-controller: $_router:9090\nsecret: private-test\n'
             : '{"experimental":{"clash_api":{"external_controller":"$_router:9090","secret":"private-test"}}}',
       );
@@ -456,7 +596,7 @@ yq() {
 }
 readlink() {
   case "$*" in
-    "$fixture/proc/555/exe"|"-f $fixture/usr/bin/"*|"-f $fixture/usr/libexec/"*) echo "$fixture/$actual";;
+    "$fixture/proc/555/exe"|"$fixture/proc/556/exe"|"-f $fixture/etc/openclash/core/"*|"-f $fixture/usr/bin/"*|"-f $fixture/usr/libexec/"*) echo "$fixture/$actual";;
     "$fixture/proc/555/fd/9") echo "socket:[${record_fd:-2222}]";;
     *) return 1;;
   esac
@@ -481,6 +621,7 @@ chmod +x "$fixture/etc/init.d/$1" "$fixture/usr/bin/$core" "$fixture/$actual" ||
       expect(result.exitCode, 0, reason: '${result.stderr}\n${result.stdout}');
       final output = result.stdout as String;
       expect(output, contains('candidate 555'));
+      expect(output, isNot(contains('candidate 556')));
       expect(output, contains('owner 555 12345 hash-'));
       expect(output, contains('listen $_router:9090'));
       expect(output, contains('fd 2222'));
@@ -504,7 +645,11 @@ chmod +x "$fixture/etc/init.d/$1" "$fixture/usr/bin/$core" "$fixture/$actual" ||
       expect(hit,contains('listen $_router:9090')); expect(hit,contains('fd 2222'));
       final replaced=await inspect({'record_fd':'3333'});
       expect(replaced,isNot(contains('fd 2222')));
-      final config=File('${dir.path}/etc/$service/run/${service == 'nikki' ? 'config.yaml' : 'config.json'}');
+      if (service == 'openclash') {
+        write('proc/556/cmdline', '$fixture/$actual\u0000-d\u0000$fixture/etc/openclash\u0000');
+        expect(await inspect({}), contains('candidate 556'));
+      }
+      final config = File('${dir.path}/$configPath');
       config.writeAsStringSync(config.readAsStringSync().replaceFirst('private-test','changed-test'));
       final changed=await inspect({});
       expect(changed,isNot(contains('listen $_router:9090')));

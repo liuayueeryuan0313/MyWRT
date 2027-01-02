@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -8,6 +9,36 @@ import 'ubus_openwrt_ext.dart';
 
 const pluginIds = {'nikki', 'nikkic', 'momo'};
 const dedicatedIds = {...pluginIds, 'nikki-concord', 'openwrt-momo'};
+
+typedef ControllerPeer = ({
+  Set<InternetAddress> localAddresses,
+  int localPort,
+  InternetAddress remoteAddress,
+  int remotePort,
+});
+
+String _procAddress(InternetAddress address) {
+  final bytes = address.rawAddress;
+  return [
+    for (var i = 0; i < bytes.length; i += 4)
+      ...bytes.sublist(i, i + 4).reversed,
+  ].map((b) => b.toRadixString(16).padLeft(2, '0')).join().toUpperCase();
+}
+
+Iterable<String> _procPeerKeys(ControllerPeer peer) sync* {
+  String port(int n) => n.toRadixString(16).padLeft(4, '0').toUpperCase();
+  final remote = _procAddress(peer.remoteAddress);
+  final lp = port(peer.localPort), rp = port(peer.remotePort);
+  for (final address in peer.localAddresses) {
+    if (address.type != peer.remoteAddress.type) continue;
+    final local = _procAddress(address);
+    yield '$remote:$rp/$local:$lp';
+    if (remote.length == 8) {
+      const mapped = '0000000000000000FFFF0000';
+      yield '$mapped$remote:$rp/$mapped$local:$lp';
+    }
+  }
+}
 
 class PluginRuntime {
   const PluginRuntime(
@@ -59,6 +90,7 @@ s=$1
 # Data-only hints are filled by the session-bound client. They shortcut parsing
 # and locating the fd, never the fresh process/hash/listener/peer checks.
 hint_mark=; hint_addr=; hint_pid=; hint_start=; hint_fd=; hint_sock=
+peer_keys=''
 inspect_listener=yes
 [ -x "/etc/init.d/$s" ] && [ -r "/etc/config/$s" ] || exit 1
 [ "$(id -u)" = 0 ] && [ -r /proc/1/status ] && [ -r /proc/net/tcp ] || exit 1
@@ -185,6 +217,16 @@ for p in /proc/[0-9]*; do
       esac
       cfg=/etc/nikkic/run/controller.json;;
     openclash:/etc/openclash/core/*|openclash:/tmp/etc/openclash/core/*)
+      # A concurrent version query has exactly two arguments, no service
+      # ancestry and no sockets. Never exclude a second serving instance.
+      if [ "$linked" = no ] && [ "$args" = "$exe
+-v" ]; then
+        if descriptors=$(ls -l "$p/fd/" 2>/dev/null); then
+          case "$descriptors" in *socket:*) ;; *) continue;; esac
+        elif [ ! -d "$p" ]; then
+          continue
+        fi
+      fi
       echo "candidate $pid"
       case "${exe##*/}" in clash|clash_meta|clash_tun|mihomo) ;; *) continue;; esac
       [ "$dir" = /etc/openclash ] || continue
@@ -217,7 +259,7 @@ for p in /proc/[0-9]*; do
   fi
   if printf '%s\n' "$addr" | grep -Eq '^[][0-9a-fA-F.:*]+$' && [ "$(printf '%s\n' "$addr" | wc -l)" -eq 1 ]; then echo "listen $addr"; fi
   if [ -n "$tlsaddr" ]; then echo "unsupported tls"; fi
-  if [ -n "$hint_fd" ] && [ -n "$hint_sock" ] && [ "$pid" = "$hint_pid" ] &&
+  if [ -z "$peer_keys" ] && [ -n "$hint_fd" ] && [ -n "$hint_sock" ] && [ "$pid" = "$hint_pid" ] &&
      [ "$start" = "$hint_start" ] && [ "$mark" = "$hint_mark" ] &&
      [ "$(readlink "$p/fd/$hint_fd" 2>/dev/null)" = "socket:[$hint_sock]" ]; then
     echo "fd $hint_sock"
@@ -229,13 +271,24 @@ for p in /proc/[0-9]*; do
     # during ls; never infer a listener from the port number alone. Recheck
     # the actual fd link before returning a listening socket inode.
     fds=$(ls -l "$p/fd/" 2>/dev/null | sed -n 's/^.* \([0-9][0-9]*\) -> socket:\[\([0-9][0-9]*\)\]$/\1 \2/p' |
-      awk 'FILENAME=="-" {if ($2 in listen) print $1 ":" $2; next}
-           $4=="0A" {listen[$10]=1}' "$@" -) || exit 1
+      awk -v wanted="$peer_keys" '
+        BEGIN { n=split(wanted,a," "); for(i=1;i<=n;i++) peers[a[i]]=1 }
+        FILENAME=="-" {
+          if ($2 in listen) print $1 ":" $2 ":fd:"
+          if ($2 in connected) print $1 ":" $2 ":peer:" connected[$2]
+          next
+        }
+        $4=="0A" {listen[$10]=1}
+        $4=="01" && $10!="0" && (($2 "/" $3) in peers) {
+          connected[$10]=$2 "/" $3
+        }' "$@" -) || exit 1
     for link in $fds; do
-      fd=${link%:*}; sock=${link#*:}
+      fd=${link%%:*}; tail=${link#*:}; sock=${tail%%:*}; tail=${tail#*:}
       if [ "$(readlink "$p/fd/$fd" 2>/dev/null)" = "socket:[$sock]" ]; then
-        echo "fd $sock"
-        echo "fdhint $fd $sock"
+        case "$tail" in
+          fd:) echo "fd $sock"; echo "fdhint $fd $sock";;
+          peer:*) echo "peer ${tail#peer:}";;
+        esac
       fi
     done
   fi
@@ -324,6 +377,15 @@ class _Evidence {
     return fields('tcp').where((l) => l.contains(':$hex ')).toList();
   }
 
+  Iterable<String> get localAddresses => fields('local');
+
+  bool ownsPeers(Set<ControllerPeer> peers) {
+    final observed = fields('peer').toSet();
+    return peers.every(
+      (peer) => _procPeerKeys(peer).where(observed.contains).length == 1,
+    );
+  }
+
   Uri? endpoint(String host) {
     final entries = fields('listen');
     final ip = InternetAddress.tryParse(host);
@@ -343,38 +405,42 @@ class _Evidence {
     }
     final port = int.tryParse(match[3]!);
     if (port == null || port < 1 || port > 65535) return null;
-    final sockets = listeners(port);
-    if (sockets.length != 1) return null;
-    final parts = sockets.single.split(' ');
-    if (parts.length != 2 ||
-        parts.last == '0' ||
-        !fields('fd').contains(parts.last)) {
+    final local = _procAddress(ip);
+    final v4 = ip.type == InternetAddressType.IPv4;
+    if (configured == '0.0.0.0' && !v4) return null;
+    final matching = listeners(port).map((row) => row.split(' ')).where((parts) {
+      final address = parts.first.split(':').first;
+      return address == local ||
+          address == '00000000000000000000000000000000' ||
+          (v4 && (address == '00000000' ||
+              address == '0000000000000000FFFF0000$local'));
+    }).toList();
+    final owned = fields('fd').toSet();
+    // Listeners bound to a different address cannot accept this connection.
+    // Every possible wildcard or exact listener still has to be ours.
+    if (matching.isEmpty || matching.any((parts) =>
+        parts.length != 2 || parts.last == '0' || !owned.contains(parts.last))) {
       return null;
     }
-    final addr = parts.first.split(':').first;
-    final bytes = ip.rawAddress;
-    final local = [
-      for (var i = 0; i < bytes.length; i += 4)
-        ...bytes.sublist(i, i + 4).reversed,
-    ].map((b) => b.toRadixString(16).padLeft(2, '0')).join().toUpperCase();
-    if (addr != local &&
-        addr != '00000000000000000000000000000000' &&
-        !(addr == '00000000' && bytes.length == 4)) {
-      return null;
-    }
-    if (configured == '0.0.0.0' && bytes.length != 4) return null;
     return Uri(scheme: 'http', host: host, port: port);
   }
 
-  String controllerMessage(String host) {
-    if (InternetAddress.tryParse(host) == null) {
-      return '域名登录的控制器地址尚未绑定到已验证的路由器会话；请使用路由器 IP 登录';
-    }
+  String controllerMessage({int? port}) {
     if (fields('unsupported').contains('tls')) {
       return '仅支持已验证的 HTTP 控制器；尚未验证此 TLS 控制器的独立证书，不会发送密钥';
     }
     if (fields('unsupported').contains('yaml')) {
       return '无法安全解析生效的 YAML 控制器地址';
+    }
+    final requestedPort =
+        port ??
+        int.tryParse(fields('listen').singleOrNull?.split(':').last ?? '');
+    if (requestedPort != null) {
+      final sockets = listeners(requestedPort);
+      if (sockets.isNotEmpty &&
+          sockets.any((s) => !fields('fd').contains(s.split(' ').last))) {
+        return '控制器端口已被其他进程占用或共享';
+      }
     }
     return '未验证控制器监听地址或套接字归属，不会发送密钥';
   }
@@ -403,7 +469,9 @@ String? _hintFor(_Evidence ev, String host) {
   }
   final endpoint = ev.endpoint(host) ?? ev.endpoint('127.0.0.1');
   if (endpoint == null) return null;
-  final inode = ev.listeners(endpoint.port).single.split(' ').last;
+  final sockets = ev.listeners(endpoint.port);
+  if (sockets.length != 1) return null;
+  final inode = sockets.single.split(' ').last;
   final links = ev
       .fields('fdhint')
       .map((v) => v.split(' '))
@@ -428,7 +496,34 @@ class RuntimeInspection {
 }
 
 extension PluginProbe on UbusClient {
-  Future<_Evidence?> _inspectService(String id, {bool listener = true}) async {
+  Future<Map<String, dynamic>> readProxyUci(String id) async {
+    if (id != 'openclash' && !pluginIds.contains(id)) return const {};
+    try {
+      final result = await call('uci', 'get', {'config': id});
+      return asMap(result['values']);
+    } on UbusException catch (e) {
+      if (isMocked || (!e.accessDenied && e.code != 6 && e.code != -32002)) {
+        return const {};
+      }
+    }
+    // An RPC ACL can hide the package options even while process inspection
+    // works. Read the fixed proxy package through the identity-bound SSH path.
+    try {
+      final result = await runRuntimeInspection(RuntimeInspection._(
+        r'''ubus call uci get "{\"config\":\"$1\"}"''',
+        id,
+      ));
+      return result.ok ? asMap(asMap(jsonDecode(result.stdout))['values']) : const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<_Evidence?> _inspectService(
+    String id, {
+    bool listener = true,
+    Set<ControllerPeer> peers = const {},
+  }) async {
     if (!pluginIds.contains(id) && id != 'openclash') return null;
     final base = baseUrl, binding = authBinding;
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -437,13 +532,17 @@ extension PluginProbe on UbusClient {
         final sid = sessionId;
         final cache = _hints[this] ??= {};
         final hint = attempt == 0 ? cache[id] : null;
-        final script =
+        var script =
             hint != null && sid != null && hint.sid == sid && base == hint.scope
             ? _inspect.replaceFirst(
                 'hint_mark=; hint_addr=; hint_pid=; hint_start=; hint_fd=; hint_sock=',
                 hint.preamble,
               )
             : _inspect;
+        if (peers.isNotEmpty) {
+          final keys = peers.expand(_procPeerKeys).toSet().join(' ');
+          script = script.replaceFirst("peer_keys=''", "peer_keys='$keys'");
+        }
         final r = await runRuntimeInspection(
           RuntimeInspection._(
             listener
@@ -485,9 +584,12 @@ extension PluginProbe on UbusClient {
             'candidates': evidence?.fields('candidate').length,
             'processVerified': evidence?.owner != null,
             'listenConfigured': evidence?.fields('listen').isNotEmpty,
-            'controllerVerified':
-                evidence?.endpoint(Uri.parse(baseUrl).host) != null,
+            'controllerVerified': evidence?.localAddresses.any(
+              (s) => evidence.endpoint(s) != null,
+            ),
             'loopbackVerified': evidence?.endpoint('127.0.0.1') != null,
+            if (peers.isNotEmpty)
+              'connectedPeersVerified': evidence?.ownsPeers(peers),
           });
         }
         // A stable, completed negative proof (including a foreign listener,
@@ -503,9 +605,10 @@ extension PluginProbe on UbusClient {
   }
 
   Future<({bool known, ControllerOwner? owner})> openClashState(
-    RouterService? service,
+    FutureOr<RouterService?> row,
   ) async {
     final ev = await _inspectService('openclash', listener: false);
+    final service = await row;
     return (
       known:
           ev?.owner != null ||
@@ -560,7 +663,6 @@ extension PluginProbe on UbusClient {
     bool tunnel = false,
   }) async {
     final base = baseUrl;
-    if (Uri.tryParse(base)?.host != host) return null;
     final ev = await _inspectService('openclash');
     if (isDisposed ||
         base != baseUrl ||
@@ -570,24 +672,107 @@ extension PluginProbe on UbusClient {
     return ev?.owner;
   }
 
-  Future<String> openClashControllerMessage(
+  /// Resolve only to a local address and listener observed through the
+  /// authenticated router session. No controller request is sent here.
+  Future<Uri> verifiedControllerEndpoint(
+    String id,
+    ControllerOwner expected,
     String host,
     int port, {
-    bool tunnel = false,
+    required bool tunnel,
   }) async {
-    if (InternetAddress.tryParse(host) == null) {
-      return '域名登录的控制器地址尚未绑定到已验证的路由器会话；请使用路由器 IP 登录';
+    final binding = authBinding;
+    final lookup = tunnel ? null : _lookupControllerAddresses(host);
+    final ev = await _inspectService(id);
+    if (ev?.owner != expected) throw const UbusException('无法确认服务归属');
+    final evidence = ev!;
+    final addresses = tunnel
+        ? ['127.0.0.1', '::1', ...evidence.localAddresses]
+        : await lookup!;
+    if (isDisposed || binding != authBinding) {
+      throw const UbusException('路由器已切换');
     }
-    final ev = await _inspectService('openclash');
-    return ev?.controllerMessage(tunnel ? '127.0.0.1' : host) ??
-        '无法确认 OpenClash 控制器归属，不会发送密钥';
+    for (final address in addresses) {
+      final endpoint = evidence.endpoint(address);
+      if (endpoint?.port == port) return endpoint!;
+    }
+    if (!tunnel) {
+      // LuCI may use a different NIC, or the controller may be loopback-only.
+      // Only offer SSH for a verified listener of this instance on this port.
+      final canTunnel = evidence.localAddresses.any(
+        (address) => evidence.endpoint(address)?.port == port,
+      );
+      if (canTunnel) {
+        throw UbusException(
+          addresses.any(evidence.localAddresses.contains)
+              ? '控制器监听在路由器的其他地址，请改用 SSH 隧道'
+              : '无法验证控制器地址属于当前路由器，请改用 SSH 隧道',
+          retryThroughSsh: true,
+        );
+      }
+    }
+    throw UbusException(evidence.controllerMessage(port: port));
+  }
+
+  Future<List<String>> _lookupControllerAddresses(String host) async {
+    final numeric = InternetAddress.tryParse(host);
+    if (numeric != null) return [numeric.address];
+    try {
+      final resolved = await InternetAddress.lookup(host)
+          .timeout(const Duration(seconds: 5));
+      return resolved.map((a) => a.address).toList();
+    } on SocketException {
+      return const [];
+    } on TimeoutException {
+      return const [];
+    }
+  }
+
+  Future<void> verifyControllerEndpoint(
+    String id,
+    ControllerOwner expected,
+    Uri endpoint, {
+    Set<ControllerPeer> peers = const {},
+  }) async {
+    final evidence = await _inspectService(id, peers: peers);
+    if (evidence == null ||
+        evidence.owner != expected ||
+        evidence.endpoint(endpoint.host) != endpoint) {
+      throw UbusException(
+        evidence?.controllerMessage(port: endpoint.port) ?? '无法确认服务归属',
+        retryThroughSsh: evidence?.owner == expected && evidence!.localAddresses
+            .any((host) => evidence.endpoint(host)?.port == endpoint.port),
+      );
+    }
+    if (!evidence.ownsPeers(peers)) {
+      throw const UbusException('无法验证实际 TCP 连接属于当前控制器，请改用 SSH 隧道', retryThroughSsh: true);
+    }
   }
 
   Future<List<PluginRuntime>> pluginStates(List<RouterService> services) =>
-      AppLogger.instance.trace('plugins.discover', () async {
+      _readPluginStates(services, pluginIds);
+
+  Future<({Set<String> ids, bool complete})> _proxyInventory() async {
+    try {
+      final probe = await runRuntimeInspection(
+        const RuntimeInspection._(_inventory, 'inventory'),
+      );
+      final lines = probe.stdout.trim().split('\n');
+      return (ids: lines.where(pluginIds.contains).toSet(),
+          complete: probe.ok && lines.last == 'done');
+    } catch (error) {
+      AppLogger.instance.failure('plugins.inventory', error);
+      return (ids: const <String>{}, complete: false);
+    }
+  }
+
+  Future<List<PluginRuntime>> _readPluginStates(
+    List<RouterService> services,
+    Set<String> ids,
+  ) => AppLogger.instance.trace('plugins.discover', () async {
         if (isDemo) {
           return [
-            for (final s in services.where((s) => pluginIds.contains(s.name)))
+            for (final s in services.where((s) => ids.contains(s.name)))
               PluginRuntime(
                 s.name,
                 manageable: true,
@@ -606,25 +791,30 @@ extension PluginProbe on UbusClient {
               ),
           ];
         }
-        final installed = <String>{};
-        var complete = false;
-        try {
-          final probe = await execCommand('/bin/sh', ['-c', _inventory]);
-          final lines = probe.stdout.trim().split('\n');
-          complete = probe.ok && lines.last == 'done';
-          installed.addAll(lines.where(pluginIds.contains));
-        } catch (e) {
-          AppLogger.instance.failure('plugins.inventory', e);
-        }
+        final binding = authBinding;
+        final base = baseUrl;
+        final host = Uri.parse(base).host;
+        final byId = {for (final service in services) service.name: service};
+        // MoMo has no sibling variant. Once its init entry is known, the
+        // inventory adds no evidence to its existing UCI and ownership checks.
+        final inventory = ids.length == 1 && ids.contains('momo') &&
+                byId.containsKey('momo')
+            ? null
+            : _proxyInventory();
         final states = await Future.wait(
-          pluginIds.map((id) async {
-            final svc = services.where((s) => s.name == id).firstOrNull;
-            final config = await tryUciGet(id);
-            if (svc == null && config.isEmpty && !installed.contains(id)) {
-              return null;
-            }
+          ids.map((id) async {
+            final svc = byId[id];
+            final installed = svc != null ||
+                (await inventory)?.ids.contains(id) == true;
+            final configRead = installed ? readProxyUci(id) : tryUciGet(id);
+            // A known installation needs both independent reads. Avoid
+            // launching a shell inspection for absent packages.
+            final inspection = installed ? _inspectService(id) : null;
+            final config = await configRead;
+            if (!installed && config.isEmpty) return null;
+            if (isDisposed || authBinding != binding || baseUrl != base) return null;
+            final ev = await (inspection ?? _inspectService(id));
             final section = asMap(config['config']);
-            final ev = await _inspectService(id);
             final enabled = section['enabled'] == null
                 ? null
                 : asBool(section['enabled']);
@@ -634,9 +824,11 @@ extension PluginProbe on UbusClient {
                 (enabled != null || ev?.owner != null) &&
                 ev != null &&
                 (ev.owner != null || (!svc.running && ev.stopped)) &&
-                (id == 'momo' || complete);
-            final host = Uri.parse(baseUrl).host;
-            final endpoint = certain ? ev.endpoint(host) : null;
+                (id == 'momo' || (await inventory)?.complete == true);
+            final endpoint = certain
+                ? ev.endpoint(host) ??
+                      ev.localAddresses.map(ev.endpoint).nonNulls.firstOrNull
+                : null;
             return PluginRuntime(
               id,
               owner: ev?.owner,
@@ -647,11 +839,14 @@ extension PluginProbe on UbusClient {
               message: !certain
                   ? '无法确认服务归属'
                   : ev.owner != null && endpoint == null
-                  ? ev.controllerMessage(host)
+                  ? ev.controllerMessage()
                   : '',
             );
           }),
         );
+        if (isDisposed || authBinding != binding || baseUrl != base) {
+          throw const UbusException('路由器已切换');
+        }
         final result = states.whereType<PluginRuntime>().toList();
         final variants = result.where((s) => s.id != 'momo').toList();
         if (variants.length > 1) {
@@ -672,13 +867,34 @@ extension PluginProbe on UbusClient {
       });
 
   Future<PluginRuntime> verifyPlugin(PluginRuntime expected) async {
-    final states = await pluginStates(await fetchServices());
+    const changed = UbusException('服务状态已变化或无操作权限，请刷新');
+    if (!pluginIds.contains(expected.id)) throw changed;
+    final binding = authBinding;
+    final base = baseUrl;
+    final family = expected.isNikki ? const {'nikki', 'nikkic'} : const {'momo'};
+    bool current() => !isDisposed && authBinding == binding && baseUrl == base;
+
+    var rows = await fetchInitRows(family);
+    if (!current()) throw changed;
+    final needsFullTable = !rows.any((row) => row.name == expected.id);
+    if (needsFullTable) rows = UbusClient.parseServices(await call('rc', 'list'));
+    if (!current()) throw changed;
+    var states = await _readPluginStates(rows, family);
+    if (!current()) throw changed;
+    if (!needsFullTable && expected.isNikki &&
+        rows.length < family.length && states.any((p) => p.conflict)) {
+      // An old vendor build can return only the requested entry even though
+      // Nikki's other installed variant appears in its unfiltered table.
+      final allRows = UbusClient.parseServices(await call('rc', 'list'));
+      if (!current()) throw changed;
+      if (allRows.where((row) => family.contains(row.name)).length > rows.length) {
+        states = await _readPluginStates(allRows, family);
+      }
+    }
     final target = states.where((p) => p.id == expected.id).firstOrNull;
-    if (isDisposed ||
-        target == null ||
-        !target.manageable ||
+    if (!current() || target == null || !target.manageable ||
         !expected.sameInstance(target)) {
-      throw const UbusException('服务状态已变化或无操作权限，请刷新');
+      throw changed;
     }
     return target;
   }
@@ -687,10 +903,7 @@ extension PluginProbe on UbusClient {
     PluginRuntime expected,
     bool Function() current,
   ) async {
-    if (isDemo ||
-        !current() ||
-        expected.controller == null ||
-        expected.controller!.host != Uri.parse(baseUrl).host) {
+    if (isDemo || !current() || expected.controller == null) {
       throw const UbusException('无法确认服务归属');
     }
     await verifyPlugin(expected);
@@ -704,14 +917,14 @@ extension PluginProbe on UbusClient {
       // output is newline-delimited and execCommand trims it, so it cannot
       // distinguish a missing field from a failed read or preserve spaces.
       // Read only the controller-specific object, not the full proxy config.
-      final result = await execCommand('/usr/bin/jsonfilter', [
-        '-i',
-        concord
-            ? '/etc/nikkic/run/controller.json'
-            : '/etc/momo/run/config.json',
-        '-e',
-        concord ? '@' : '@.experimental.clash_api',
-      ]);
+      final result = await runRuntimeInspection(
+        RuntimeInspection._(
+          concord
+              ? "/usr/bin/jsonfilter -i /etc/nikkic/run/controller.json -e '@'"
+              : "/usr/bin/jsonfilter -i /etc/momo/run/config.json -e '@.experimental.clash_api'",
+          concord ? 'nikkic-secret' : 'momo-secret',
+        ),
+      );
       secret = _decodeControllerSecret(
         result,
         jsonKey: concord ? 'Secret' : 'secret',
@@ -719,11 +932,10 @@ extension PluginProbe on UbusClient {
     } else {
       // The generated YAML can override UCI mixin values. JSON quoting keeps
       // whitespace intact while returning only this single scalar.
-      final result = await execCommand('/bin/sh', [
-        '-c',
-        r'''command -v yq >/dev/null || exit 127
-yq -M -o=json '.secret // ""' /etc/nikki/run/config.yaml''',
-      ]);
+      final result = await runRuntimeInspection(
+        const RuntimeInspection._(r'''command -v yq >/dev/null || exit 127
+yq -M -o=json '.secret // ""' /etc/nikki/run/config.yaml''', 'nikki-secret'),
+      );
       if (result.code == 127) {
         throw const UbusException('缺少 yq，无法安全读取 Nikki 生效配置中的控制器密钥');
       }
@@ -733,26 +945,5 @@ yq -M -o=json '.secret // ""' /etc/nikki/run/config.yaml''',
       throw const UbusException('无法确认服务归属');
     }
     return secret;
-  }
-
-  Future<void> checkPluginController(
-    PluginRuntime expected,
-    bool Function() current,
-  ) async {
-    final endpoint = expected.controller;
-    if (isDisposed ||
-        !current() ||
-        endpoint == null ||
-        Uri.parse(baseUrl).host != endpoint.host) {
-      throw const UbusException('路由器已切换');
-    }
-    final evidence = await _inspectService(expected.id);
-    if (isDisposed ||
-        !current() ||
-        evidence == null ||
-        evidence.owner != expected.owner ||
-        evidence.endpoint(endpoint.host) != endpoint) {
-      throw const UbusException('无法确认服务归属');
-    }
   }
 }

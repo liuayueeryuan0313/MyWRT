@@ -8,6 +8,7 @@ import 'package:prism_ui/prism_ui.dart' as ui;
 
 import '../../data/app_logger.dart';
 import '../../data/router_store.dart';
+import '../../data/ubus_client.dart';
 import '../../data/ubus_passwall_ext.dart';
 import '../../ui/app_icons.dart';
 import '../../ui/dashboard_chrome.dart';
@@ -52,6 +53,14 @@ class _PassWallPageState extends State<PassWallPage> {
 
   int _selected = 0;
   PassWallConfig _config = const PassWallConfig();
+  late final UbusClient _boundRouter;
+  late final int _boundSession;
+  int _refreshTicket = 0;
+
+  bool get _routerCurrent => mounted && !widget.store.isDisposed &&
+      _boundSession == widget.store.sessionGen &&
+      identical(_boundRouter, widget.store.client);
+
   bool _loading = true;
   bool _serviceBusy = false;
   bool _updatingSubs = false;
@@ -66,6 +75,8 @@ class _PassWallPageState extends State<PassWallPage> {
   @override
   void initState() {
     super.initState();
+    _boundRouter = widget.store.client;
+    _boundSession = widget.store.sessionGen;
     AppLogger.instance.event('passwall.page.open');
     final sum = widget.store.passWall;
     _config = PassWallConfig(
@@ -115,26 +126,29 @@ class _PassWallPageState extends State<PassWallPage> {
 
   Future<void> _refresh({bool silent = false}) => AppLogger.instance.trace('passwall.refresh', () async {
     AppLogger.instance.event('passwall.sync', {'silent':silent});
+    if (!_routerCurrent) return;
+    final ticket = ++_refreshTicket;
+    bool current() => _routerCurrent && ticket == _refreshTicket;
     if (!silent) {
       _busyNotifier.value = true;
       _loadError = null;
       _bump();
     }
     try {
-      final cfg = await widget.store.client.fetchPassWallConfig(
+      final cfg = await _boundRouter.fetchPassWallConfig(
         backend: _config.backend,
-      );
-      if (!mounted) return;
+      ).timeout(const Duration(seconds: 12));
+      if (!current()) return;
       _config = cfg;
       _loading = false;
       widget.store.passWall = cfg.toSummary();
       widget.store.notifyAppsUpdated();
     } catch (e) {
-      if (!mounted) return;
+      if (!current()) return;
       _loading = false;
-      _loadError = e.toString();
+      _loadError = e is TimeoutException ? tr('面板连接超时，请重试') : e.toString();
     } finally {
-      if (mounted) {
+      if (mounted && ticket == _refreshTicket) {
         _busyNotifier.value = false;
         _bump();
       }
@@ -449,7 +463,7 @@ class _PassWallPageState extends State<PassWallPage> {
           onPressed: () => unawaited(_refresh()),
         ),
         ui.IconButton(
-          tooltip: tr("基础设置"),
+          tooltip: tr("设置"),
           onPressed: _openSettingsSheet,
           icon: const ui.GlyphIcon(AppIcons.settings, size: 20),
         ),

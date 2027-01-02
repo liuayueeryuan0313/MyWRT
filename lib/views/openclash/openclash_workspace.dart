@@ -109,6 +109,9 @@ class _OpenClashPageState extends State<OpenClashPage>
     tr('规则'),
   ];
 
+  Timer? _verificationDelay;
+  bool _showVerification = false;
+
   @override
   void initState() {
     super.initState();
@@ -130,6 +133,13 @@ class _OpenClashPageState extends State<OpenClashPage>
           {'entry':_ctrl.entry.value.name});
       }
     });
+    if (_ctrl.entry.value == ManagementEntry.verifying) {
+      _verificationDelay = Timer(const Duration(milliseconds: 550), () {
+        if (mounted && _ctrl.entry.value == ManagementEntry.verifying) {
+          setState(() => _showVerification = true);
+        }
+      });
+    }
     unawaited(_ctrl.init());
   }
 
@@ -155,6 +165,7 @@ class _OpenClashPageState extends State<OpenClashPage>
     _connsSearchCtrl.dispose();
     _rulesSearchVisible.dispose();
     _rulesSearchCtrl.dispose();
+    _verificationDelay?.cancel();
     _ctrl.dispose();
     super.dispose();
   }
@@ -284,9 +295,8 @@ class _OpenClashPageState extends State<OpenClashPage>
           busy: _ctrl.busyNotifier,
           onPressed: () => unawaited(_ctrl.refreshAll(showIndicator: true)),
         ),
-        if (!_ctrl.isPlugin)
-          ui.IconButton(
-            tooltip: tr("OpenClash 设置"),
+        ui.IconButton(
+            tooltip: tr("面板设置"),
             onPressed: _openSettings,
             icon: const ui.GlyphIcon(AppIcons.settings, size: 20),
           ),
@@ -418,7 +428,7 @@ class _OpenClashPageState extends State<OpenClashPage>
           subItems: [
             for (final style in ProxyViewStyle.values)
               ui.PopupMenuItem(
-                label: style.label,
+                label: tr(style.label),
                 checked: _ctrl.proxyViewStyle == style,
                 onPressed: () => unawaited(_ctrl.setProxyViewStyle(style)),
               ),
@@ -625,7 +635,11 @@ class _OpenClashPageState extends State<OpenClashPage>
           menuBuilder: (_) => null,
         ),
         body: state == ManagementEntry.verifying
-            ? _unverifiedOverview(context)
+            ? Center(
+                child: _showVerification
+                    ? const ui.ActivityIndicator()
+                    : const SizedBox.shrink(),
+              )
             : Center(child: Text(tr('无法确认 OpenClash 控制器归属'))),
       );
     },
@@ -640,86 +654,6 @@ class _OpenClashPageState extends State<OpenClashPage>
     ),
     ui.NavigationDockDestination(glyph: AppIcons.rules, label: tr("规则")),
   ];
-
-  /// Only geometry and fixed labels: the real workspace is not mounted,
-  /// no service/network state can be painted, and no operation is reachable.
-  Widget _unverifiedOverview(BuildContext context) {
-    Widget metric(String title) => Expanded(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: 5,
-        children: [
-          Text(tr(title), style: ui.AppTextStyle.caption1.of(context)),
-          Text('—', style: ui.AppTextStyle.headline.of(context)),
-        ],
-      ),
-    );
-    return Semantics(
-      container: true,
-      identifier: 'openclash_verifying',
-      explicitChildNodes: true,
-      child: Stack(
-        children: [
-          ListView(
-            padding: EdgeInsets.fromLTRB(
-              16,
-              MediaQuery.paddingOf(context).top + 8,
-              16,
-              114,
-            ),
-            children: [
-              DashboardCard(
-                radius: 24,
-                padding: const EdgeInsets.all(18),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: 16,
-                  children: [
-                    Row(
-                      spacing: 10,
-                      children: [
-                        const ui.ActivityIndicator(),
-                        Expanded(
-                          child: Text(
-                            tr('正在验证服务归属'),
-                            style: ui.AppTextStyle.headline.of(context),
-                          ),
-                        ),
-                      ],
-                    ),
-                    Row(children: [metric('上行'), metric('下行'), metric('核心内存')]),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              DashboardCard(
-                radius: 24,
-                padding: const EdgeInsets.all(16),
-                child: Row(children: [metric('出站模式'), metric('活动连接')]),
-              ),
-            ],
-          ),
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: 0,
-            child: ExcludeSemantics(
-              child: IgnorePointer(
-                child: Opacity(
-                  opacity: 0.65,
-                  child: ui.NavigationDock(
-                    destinations: _destinations,
-                    selectedIndex: 0,
-                    onSelected: (_) {},
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 
   Widget _workspace(BuildContext context) {
     final cs = context.colorScheme;

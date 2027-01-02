@@ -210,7 +210,9 @@ class _AppsViewState extends State<AppsView> {
                           )
                         else
                           StatusPill(
-                            label: tr("网页管理"),
+                            label: app.luciPath == null
+                                ? tr("已安装")
+                                : tr("网页管理"),
                             tone: StatusTone.info,
                             compact: true,
                           ),
@@ -280,6 +282,28 @@ class _AppsViewState extends State<AppsView> {
     );
   }
 
+  Widget _installedPreview(BuildContext context, String title, Widget icon) =>
+      Padding(
+        padding: const EdgeInsets.only(top: 12),
+        child: DashboardCard(
+          padding: const EdgeInsets.all(18),
+          child: Row(
+            spacing: 14,
+            children: [
+              SizedBox(width: 48, height: 48, child: Center(child: icon)),
+              Expanded(
+                child: Text(title, style: ui.AppTextStyle.headline.of(context)),
+              ),
+              StatusPill(
+                label: tr("已安装"),
+                tone: StatusTone.muted,
+                compact: true,
+              ),
+            ],
+          ),
+        ),
+      );
+
   @override
   Widget build(BuildContext context) {
     final store = widget.store;
@@ -293,6 +317,7 @@ class _AppsViewState extends State<AppsView> {
         final hp = store.homeProxy;
         final ns = store.networkShare;
         final uu = store.uuBooster;
+        final hints = store.appInstallHints;
         final otherApps = store.installedApps.where((a) => !dedicatedIds.contains(a.id)).toList();
 
         return ListView(
@@ -402,6 +427,12 @@ class _AppsViewState extends State<AppsView> {
               openBuilder: (_, _) => RouterFileManagerPage(store: store),
             ),
 
+            if (!oc.installed && hints.contains('openclash'))
+              _installedPreview(
+                context,
+                'OpenClash',
+                const OpenClashBrandIcon(size: 36, radius: 11),
+              ),
             if (oc.installed) ...[
               const SizedBox(height: 12),
               ServiceAppEntryCard(
@@ -436,6 +467,20 @@ class _AppsViewState extends State<AppsView> {
                 openBuilder: (_, _) => OpenClashPage(store: store, verifyAtEntry: true),
               ),
             ],
+            if (!store.plugins.any((p) => p.isNikki) &&
+                (hints.contains('nikki') || hints.contains('nikkic')))
+              _installedPreview(
+                context,
+                'Nikki',
+                const PluginMonogram(id: 'nikki'),
+              ),
+            if (!store.plugins.any((p) => p.id == 'momo') &&
+                hints.contains('momo'))
+              _installedPreview(
+                context,
+                'OpenWrt MoMo',
+                const PluginMonogram(id: 'momo'),
+              ),
             for (final plugin in store.plugins) ...[
               const SizedBox(height: 12),
               PluginEntry(
@@ -449,6 +494,15 @@ class _AppsViewState extends State<AppsView> {
                 ),
               ),
             ],
+            if (!pw.installed &&
+                (hints.contains('passwall') || hints.contains('passwall2')))
+              _installedPreview(
+                context,
+                hints.contains('passwall2') && !hints.contains('passwall')
+                    ? 'PassWall 2'
+                    : 'PassWall',
+                const PassWallBrandIcon(size: 36, radius: 11),
+              ),
             if (pw.installed) ...[
               const SizedBox(height: 12),
               ServiceAppEntryCard(
@@ -483,6 +537,12 @@ class _AppsViewState extends State<AppsView> {
                 openBuilder: (_, _) => PassWallPage(store: store),
               ),
             ],
+            if (!hp.installed && hints.contains('homeproxy'))
+              _installedPreview(
+                context,
+                'HomeProxy',
+                const HomeProxyBrandIcon(size: 36, radius: 11),
+              ),
             if (hp.installed) ...[
               const SizedBox(height: 12),
               ServiceAppEntryCard(
@@ -520,6 +580,13 @@ class _AppsViewState extends State<AppsView> {
                 openBuilder: (_, _) => HomeProxyPage(store: store),
               ),
             ],
+            if (!ns.installed &&
+                hints.any(const {'samba', 'samba4', 'ksmbd'}.contains))
+              _installedPreview(
+                context,
+                tr("网络共享"),
+                const ui.GlyphIcon(AppIcons.folderShare, size: 25),
+              ),
             if (ns.installed) ...[
               const SizedBox(height: 12),
               ServiceAppEntryCard(
@@ -562,6 +629,9 @@ class _AppsViewState extends State<AppsView> {
                 openBuilder: (_, _) => NetworkSharePage(store: store),
               ),
             ],
+            if (!uu.installed &&
+                (hints.contains('uuplugin') || hints.contains('uugamebooster')))
+              _installedPreview(context, tr("UU 游戏加速器"), const Text('UU')),
             if (uu.installed) ...[
               const SizedBox(height: 12),
               ServiceAppEntryCard(
@@ -603,6 +673,7 @@ class _AppsViewState extends State<AppsView> {
                 !hp.installed &&
                 !ns.installed &&
                 store.plugins.isEmpty &&
+                hints.isEmpty &&
                 otherApps.isEmpty &&
                 (store.loadingApps || !store.appsEverLoaded)) ...[
               const SizedBox(height: 44),

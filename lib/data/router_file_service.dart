@@ -147,8 +147,7 @@ class SftpRouterFileService extends RouterFileService {
   SSHClient? _ssh;
   SftpClient? _sftp;
   bool _closed = false;
-  String? _boundEndpoint;
-  String _identity(RouterProfile p) => '${p.id}|${p.sshHost}|${p.sshPort}|${p.username}|${p.sshAuthMode}';
+  Object? _boundEndpoint;
 
   static const _requestDeadline = Duration(seconds: 20);
   static const _transferDeadline = Duration(minutes: 5);
@@ -159,25 +158,31 @@ class SftpRouterFileService extends RouterFileService {
       SftpFileOpenMode.create |
       SftpFileOpenMode.exclusive;
 
-  Future<SftpClient> _connect(RouterProfile profile) async {
-    _disconnect();
-    final ssh = await _sshService.connectClient(profile);
-    if (_closed) {
-      ssh.close();
-      throw const RouterFileException('文件管理已关闭');
-    }
-    _ssh = ssh;
-    try {
-      final sftp = await ssh.sftp().timeout(_handshakeDeadline);
-      await sftp.handshake.timeout(_handshakeDeadline);
-      return _sftp = sftp;
-    } catch (_) {
-      _disconnect();
-      throw const RouterFileException(
-        '无法启动 SFTP。使用 Dropbear 的路由器请确认已安装 openssh-sftp-server。',
-      );
-    }
-  }
+  Future<SftpClient> _connect(RouterProfile profile) =>
+      AppLogger.instance.trace('sftp.connect', () async {
+        AppLogger.instance.event('sftp.profile', {
+          'custom': profile.id.startsWith('terminal:'),
+          'auth': profile.sshAuthMode.name,
+          'port': profile.sshPort,
+        });
+        _disconnect();
+        final ssh = await _sshService.connectClient(profile);
+        if (_closed) {
+          ssh.close();
+          throw const RouterFileException('文件管理已关闭');
+        }
+        _ssh = ssh;
+        try {
+          final sftp = await ssh.sftp().timeout(_handshakeDeadline);
+          await sftp.handshake.timeout(_handshakeDeadline);
+          return _sftp = sftp;
+        } catch (_) {
+          _disconnect();
+          throw const RouterFileException(
+            '无法启动 SFTP。使用 Dropbear 的路由器请确认已安装 openssh-sftp-server。',
+          );
+        }
+      });
 
   Future<T> _use<T>(
     String action,
@@ -186,7 +191,7 @@ class SftpRouterFileService extends RouterFileService {
   }) => AppLogger.instance.trace('sftp.$action', () async {
     if (_closed) throw const RouterFileException('文件管理已关闭');
     final profile = _profile();
-    final identity = _identity(profile);
+    final identity = SshService.connectionSettings(profile);
     if (_boundEndpoint != null && _boundEndpoint != identity) {
       close();
       throw const RouterFileException('路由器连接已切换，请重新打开文件管理');
@@ -196,7 +201,7 @@ class SftpRouterFileService extends RouterFileService {
         ? _sftp!
         : await _connect(profile);
     try {
-      if (_closed || _identity(_profile()) != identity) {
+      if (_closed || SshService.connectionSettings(_profile()) != identity) {
         close();
         throw const RouterFileException('路由器连接已切换，请重新打开文件管理');
       }
@@ -222,7 +227,7 @@ class SftpRouterFileService extends RouterFileService {
 
   void _disconnect() {
     _sftp = null;
-    _ssh?.close();
+    _ssh?.close().ignore();
     _ssh = null;
   }
 

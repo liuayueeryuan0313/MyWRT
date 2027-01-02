@@ -1662,7 +1662,8 @@ void main() {
           await settle(tester);
 
           expect(find.text('OpenWrt Reference Router'), findsOneWidget);
-          expect(find.text('网络流量'), findsOneWidget);
+          expect(find.text('网络流量'), findsNothing);
+          expect(find.text('实时'), findsWidgets);
           expect(
             tester.takeException(),
             isNull,
@@ -1675,6 +1676,26 @@ void main() {
           await tester.tap(find.byTooltip('展开流量走势'));
           await settle(tester);
           expect(find.byKey(const ValueKey('live')), findsOneWidget);
+
+          for (final mode in ['今日', '7天']) {
+            await tester.tap(find.text(mode).first);
+            await settle(tester);
+            final chart = find.byKey(ValueKey(mode == '今日' ? 'today' : 'week'));
+            final rect = tester.getRect(chart);
+            final drag = await tester.startGesture(rect.centerLeft + const Offset(5, 0));
+            await drag.moveBy(const Offset(32, 0));
+            await tester.pump();
+            final tooltip = find.descendant(of: chart, matching: find.textContaining('↓ '));
+            final first = tester.widget<Text>(tooltip).data;
+            await drag.moveTo(rect.centerRight - const Offset(2, 0));
+            await tester.pump();
+            expect(tester.widget<Text>(tooltip).data, isNot(first));
+            await drag.up();
+            await tester.pump();
+            expect(tooltip, findsNothing);
+          }
+          await tester.tap(find.text('实时').first);
+          await settle(tester);
 
           // Switch across all 4 tabs (主页, 终端, 应用, 配置)
           for (final tabIndex in const [1, 2, 3, 0]) {
@@ -1696,7 +1717,7 @@ void main() {
         await settle(tester);
         expect(find.text('应用设置'), findsOneWidget);
         expect(find.text('外观'), findsOneWidget);
-        expect(find.text('检查更新'), findsNothing);
+        expect(find.text('检查更新'), findsOneWidget);
         expect(find.text('刷新周期'), findsNothing);
         expect(find.text('关于'), findsOneWidget);
         expect(tester.takeException(), isNull);
@@ -1727,8 +1748,8 @@ void main() {
         // Open About sub-page
         await tester.tap(find.text('关于'));
         await settle(tester);
-        expect(find.text('检查更新'), findsOneWidget);
-        expect(find.text('每次打开自动检查更新'), findsOneWidget);
+        expect(find.text('检查更新'), findsNothing);
+        expect(find.text('每次打开自动检查更新'), findsNothing);
         expect(find.text('MyWRT'), findsOneWidget);
         expect(find.text('项目主页'), findsOneWidget);
         expect(find.text('反馈（Issues）'), findsOneWidget);
@@ -1787,6 +1808,14 @@ void main() {
         await tester.tap(find.text('OpenWrt Reference Router'));
         await settle(tester);
         expect(find.text('系统与加速'), findsOneWidget);
+        await tester.ensureVisible(find.text('MaoFan 在线更新'));
+        await settle(tester);
+        await tester.tap(find.text('MaoFan 在线更新'));
+        await settle(tester);
+        expect(find.text('自动检查更新'), findsOneWidget);
+        expect(find.text('监控 WAN 接口'), findsNothing);
+        await tester.tap(find.byTooltip('返回'));
+        await settle(tester);
         expect(find.text('物理端口'), findsNothing);
         expect(find.text('温度传感器'), findsNothing);
         expect(tester.widget<Text>(find.text('ImmortalWrt 24.10.2').last).maxLines, isNull);
@@ -1808,7 +1837,8 @@ void main() {
         expect(tester.takeException(), isNull, reason: 'ClientsPage failed');
         await tester.tap(find.byTooltip('返回'));
         await settle(tester);
-        expect(find.text('网络流量'), findsOneWidget);
+        expect(find.text('网络流量'), findsNothing);
+          expect(find.text('实时'), findsWidgets);
         expect(tester.takeException(), isNull, reason: 'Back from ClientsPage failed');
 
         // Open Wireless card -> verify it opens as a Bottom Sheet
@@ -2196,6 +2226,7 @@ void main() {
         expect(store2.loggedIn, isTrue);
         expect(store2.snapshot, isNotNull);
         expect(store2.openClash.installed, isFalse);
+        expect(store2.appInstallHints, contains('openclash'));
         expect(store2.networkShare.installed, isTrue);
         expect(store2.proxyOutboundIp, isNull);
 
@@ -2217,7 +2248,14 @@ void main() {
             .widget<ui.NavigationDock>(find.byType(ui.NavigationDock))
             .onSelected(2);
         await settle(tester);
-        expect(find.text('OpenClash'), findsNothing);
+        final cachedOpenClash = find.text('OpenClash');
+        expect(cachedOpenClash, findsOneWidget);
+        final installPreview = find.ancestor(
+          of: cachedOpenClash,
+          matching: find.byType(DashboardCard),
+        );
+        expect(tester.widget<DashboardCard>(installPreview).onPressed, isNull);
+        expect(find.text('重启核心'), findsNothing);
         expect(find.text('网络共享'), findsOneWidget);
         expect(tester.takeException(), isNull);
 
@@ -3584,7 +3622,7 @@ void main() {
       );
       await tester.pump();
       expect(find.text('v1.7.2.261227.4 (31)'), findsOneWidget);
-      expect(find.text('v1.7.2.261227.4'), findsOneWidget);
+      expect(find.text('v1.7.2.261227.4'), findsNothing);
       expect(RouterStore.compareSemver(store.appVersionName, '1.7.2.261227(4)'), 0);
       expect(RouterStore.compareSemver('1.7.2.261227.5', store.appVersionName), greaterThan(0));
     });
@@ -3611,6 +3649,7 @@ void main() {
         );
         addTearDown(store.dispose);
 
+        await prefs.setString('colorStyle', 'monochrome');
         // Auto-check fires once on init when enabled by default.
         await store.init();
         await tester.pump();
@@ -3619,6 +3658,8 @@ void main() {
         expect(store.hasAppUpdate, isTrue);
 
         await store.setThemeModeKey('dark');
+        expect(store.colorStyleKey, 'tinted');
+        await store.setColorStyleKey('soft');
         await store.setSeedArgb(0xFFE35D97);
         expect(prefs.getInt('seedArgb'), 0xFFE35D97.toSigned(32));
         expect(RouterStore.compareSemver('1.7.0.261220(2)', '1.7.0.261220(1)'), greaterThan(0));
@@ -3635,6 +3676,7 @@ void main() {
         );
         addTearDown(store2.dispose);
         await store2.init();
+        expect(store2.colorStyleKey, 'soft');
         expect(store2.seedArgb, 0xFFE35D97);
         expect(store2.themeModeKey, 'dark');
         expect(fetchCalls, 1);
@@ -3668,22 +3710,11 @@ void main() {
 
         expect(find.text('外观'), findsOneWidget);
         expect(find.text('关于'), findsOneWidget);
-        expect(find.text('检查更新'), findsNothing);
-        expect(find.text('刷新周期'), findsNothing);
-
-        // Navigate into About page and verify all required sections.
-        await tester.ensureVisible(find.text('关于'));
-        await tester.pump();
-        await tester.tap(find.text('关于'));
-        for (var i = 0; i < 12; i++) {
-          await tester.pump(const Duration(milliseconds: 65));
-        }
-
-        expect(find.text('MyWRT'), findsOneWidget);
         expect(find.text('检查更新'), findsOneWidget);
+        expect(find.text('刷新周期'), findsNothing);
         expect(find.text('每次打开自动检查更新'), findsOneWidget);
         expect(find.text('新版本 v9.9.9'), findsOneWidget);
-        expect(find.text('前往下载'), findsOneWidget);
+        expect(find.text('下载'), findsOneWidget);
         await tester.ensureVisible(find.text('立即检查'));
         await tester.pump();
 
@@ -3696,6 +3727,16 @@ void main() {
         await tester.pump();
         expect(fetchCalls, 3);
 
+        // Bring About back below the pinned toolbar.
+        Scrollable.of(tester.element(find.text('关于'))).position.jumpTo(0);
+        await tester.pump();
+        await tester.tap(find.text('关于'));
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(milliseconds: 65));
+        }
+
+        expect(find.text('MyWRT'), findsOneWidget);
+        expect(find.text('检查更新'), findsNothing);
         expect(find.text('项目主页'), findsOneWidget);
         expect(find.text('反馈（Issues）'), findsOneWidget);
         expect(find.text('开发者主页'), findsOneWidget);
@@ -4176,12 +4217,12 @@ void main() {
 
         // Scroll back up so "网络流量" card is visible, then long-press to enter edit mode
         await tester.scrollUntilVisible(
-          find.text('网络流量'),
+          find.text('实时'),
           -300,
           scrollable: homeScrollable,
         );
         await tester.pump(const Duration(milliseconds: 120));
-        await tester.longPress(find.text('网络流量'));
+        await tester.longPress(find.text('实时').first);
         await tester.pump(const Duration(milliseconds: 220));
         expect(store.dashboardEditing, isTrue);
         await tester.tap(find.byTooltip('完成编辑'));

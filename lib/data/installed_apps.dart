@@ -445,12 +445,20 @@ extension InstalledAppsApi on UbusClient {
   }
 
   Future<List<InstalledRouterApp>> fetchInstalledRouterApps(
-    List<RouterService> services, {
+    FutureOr<List<RouterService>> services, {
     Set<String>? dedicatedMenus,
+    void Function(Set<String>, List<InstalledRouterApp>)? onMenuInventory,
   }) => AppLogger.instance.trace('plugins.fetchInstalledRouterApps', () async {
+    if (!hasSession) await services;
     if (!hasSession) return const [];
-    final svcByLower = {for (final s in services) s.name.toLowerCase(): s};
+    final binding = authBinding;
+    void requireCurrent() {
+      if (isDisposed || authBinding != binding) {
+        throw const UbusException('路由器已切换');
+      }
+    }
     final files = <String, String>{};
+    final menuIds = <String>{};
     final routes = <String, ({String path, String? title})>{};
     if (_hasUbusMethodAcl('file', 'list')) {
       final dirs = await Future.wait([
@@ -459,6 +467,7 @@ extension InstalledAppsApi on UbusClient {
             'path': dir,
           }).catchError((_) => const <String, dynamic>{}),
       ]);
+      requireCurrent();
       for (final (index, dir) in dirs.indexed) {
         final folder = index == 0 ? _menus : _controllers;
         for (final raw in asList(dir['entries'])) {
@@ -472,12 +481,14 @@ extension InstalledAppsApi on UbusClient {
             continue;
           }
           final id = _canonicalAppId(name);
-          if (dedicatedIds.contains(id)) {
-            dedicatedMenus?.add(switch (id) {
+          if (_dedicatedAppIds.contains(id)) {
+            final canonical = switch (id) {
               'nikki-concord' => 'nikkic',
               'openwrt-momo' => 'momo',
               _ => id,
-            });
+            };
+            menuIds.add(canonical);
+            if (dedicatedIds.contains(id)) dedicatedMenus?.add(canonical);
           }
           if (id.isEmpty ||
               _dedicatedAppIds.contains(id) ||
@@ -488,24 +499,38 @@ extension InstalledAppsApi on UbusClient {
         }
       }
     }
+    onMenuInventory?.call(Set.unmodifiable(menuIds), [
+      for (final id in files.keys.toList()..sort())
+        InstalledRouterApp(
+          id: id,
+          title: _knownCatalog[id]?.title ?? _formatFallbackTitle(id),
+          category: _knownCatalog[id]?.category ?? 'service',
+        ),
+    ]);
     // Limit parallel RPCs on small routers. A bad descriptor must not hide other apps.
     if (_hasUbusMethodAcl('file', 'read')) {
       final entries = files.entries.toList();
-      for (var i = 0; i < entries.length && !isDisposed; i += 4) {
-        await Future.wait(
-          entries.skip(i).take(4).map((entry) async {
-            try {
-              final route = await _readAppRoute(entry.value);
-              if (route != null) routes[entry.key] = route;
-            } on UbusException {
-              // Use the known route when file access is restricted.
-            } on FormatException {
-              // Some vendor menu files contain non-standard JSON.
-            }
-          }),
-        );
+      var next = 0;
+      Future<void> readMenus() async {
+        while (next < entries.length && !isDisposed && authBinding == binding) {
+          final entry = entries[next++];
+          try {
+            final route = await _readAppRoute(entry.value);
+            if (route != null) routes[entry.key] = route;
+          } on UbusException {
+            // Use the known route when file access is restricted.
+          } on FormatException {
+            // Some vendor menu files contain non-standard JSON.
+          }
+        }
       }
+      await Future.wait([for (var i = 0; i < 4 && i < entries.length; i++) readMenus()]);
+      requireCurrent();
     }
+    final svcByLower = {
+      for (final s in await services) s.name.toLowerCase(): s,
+    };
+    requireCurrent();
     final discoveredIds = files.keys.toSet();
     for (final entry in _knownCatalog.entries) {
       if (entry.value.serviceAliases.any(

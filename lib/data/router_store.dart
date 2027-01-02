@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as ui;
 
 import 'app_logger.dart';
+import 'app_download.dart';
 import 'demo_router_backend.dart';
 import 'format_utils.dart';
 import 'models.dart';
@@ -54,6 +55,8 @@ class AppReleaseInfo {
     this.htmlUrl = RouterStore.appReleasesUrl,
     this.apkDownloadUrl,
     this.ipaDownloadUrl,
+    this.apkDigest,
+    this.ipaDigest,
     this.publishedDate = '',
   });
 
@@ -64,11 +67,15 @@ class AppReleaseInfo {
   final String htmlUrl;
   final String? apkDownloadUrl;
   final String? ipaDownloadUrl;
+  final String? apkDigest;
+  final String? ipaDigest;
   final String publishedDate;
 
   /// A release can exist before an installation package for iOS is published.
-  static AppReleaseInfo? fromGithubJson(Map<String, dynamic> json,
-      {List<String>? supportedAbis}) {
+  static AppReleaseInfo? fromGithubJson(
+    Map<String, dynamic> json, {
+    List<String>? supportedAbis,
+  }) {
     final tagName = (asStr(json['tag_name']) ?? '').trim();
     final version = tagName.replaceFirst(RegExp(r'^[vV]'), '').trim();
     if (version.isEmpty || _commonAppVersion(version) == null) return null;
@@ -79,7 +86,7 @@ class AppReleaseInfo {
         .take(8)
         .toList();
 
-    String? apkUrl;
+    String? apkUrl, apkDigest, ipaDigest;
     var apkRank = -1;
     String? ipaUrl;
     var ipaRank = -1;
@@ -90,15 +97,31 @@ class AppReleaseInfo {
       final url = asStr(am['browser_download_url']) ?? '';
       if (url.isEmpty) continue;
       if (name.endsWith('.apk')) {
-        final abi = name.contains('x86_64') || name.contains('x86-64') || name.contains('x64')
+        final abi =
+            name.contains('x86_64') ||
+                name.contains('x86-64') ||
+                name.contains('x64')
             ? 'x86_64'
-            : name.contains('arm64') || name.contains('aarch64') ? 'arm64-v8a'
-            : name.contains('armeabi') || name.contains('armv7') ? 'armeabi-v7a'
-            : name.contains('x86') ? 'x86' : null;
-        final rank = supportedAbis == null ? (apkUrl == null ? 1 : 0) :
-            abi == null && (name.contains('universal') || name.contains('all-abi')) ? 1 :
-            abi != null && supportedAbis.contains(abi) ? 100 - supportedAbis.indexOf(abi) : -1;
-        if (rank > apkRank) { apkRank = rank; apkUrl = url; }
+            : name.contains('arm64') || name.contains('aarch64')
+            ? 'arm64-v8a'
+            : name.contains('armeabi') || name.contains('armv7')
+            ? 'armeabi-v7a'
+            : name.contains('x86')
+            ? 'x86'
+            : null;
+        final rank = supportedAbis == null
+            ? (apkUrl == null ? 1 : 0)
+            : abi == null &&
+                  (name.contains('universal') || name.contains('all-abi'))
+            ? 1
+            : abi != null && supportedAbis.contains(abi)
+            ? 100 - supportedAbis.indexOf(abi)
+            : -1;
+        if (rank > apkRank) {
+          apkRank = rank;
+          apkUrl = url;
+          apkDigest = asStr(am['digest']);
+        }
       }
       if (name.endsWith('.ipa') && !name.contains('simulator')) {
         // Do not prefer a device-specific development build over a
@@ -106,6 +129,7 @@ class AppReleaseInfo {
         final rank = name.contains('development') ? 0 : 1;
         if (rank > ipaRank) {
           ipaUrl = url;
+          ipaDigest = asStr(am['digest']);
           ipaRank = rank;
         }
       }
@@ -119,6 +143,8 @@ class AppReleaseInfo {
       htmlUrl: htmlUrl == null || htmlUrl.isEmpty
           ? RouterStore.appReleasesUrl
           : htmlUrl,
+      apkDigest: apkDigest,
+      ipaDigest: ipaDigest,
       apkDownloadUrl: apkUrl,
       ipaDownloadUrl: ipaUrl,
       publishedDate: (asStr(json['published_at']) ?? '').split('T').first,
@@ -155,6 +181,8 @@ class RouterStore extends ChangeNotifier {
        sshService = sshService ?? const SshService() {
     _client.sshService = this.sshService;
     _client.sshProfileProvider = () => activeProfile;
+    _client.runtimeSshProfileProvider = () =>
+        activeProfile == null ? null : terminalProfile;
     SshService.onPinHostKey = pinProfileSshHostKey;
   }
 
@@ -225,6 +253,7 @@ class RouterStore extends ChangeNotifier {
   bool get isIOSAppUpdate => defaultTargetPlatform == TargetPlatform.iOS;
   bool get latestAppReleaseHasIOSPackage =>
       latestAppRelease?.ipaDownloadUrl?.isNotEmpty == true;
+  final appDownload = AppDownload();
   bool autoCheckAppUpdate = true;
   bool checkingAppUpdate = false;
   AppReleaseInfo? latestAppRelease;
@@ -275,7 +304,7 @@ class RouterStore extends ChangeNotifier {
   });
 
   String themeModeKey = 'system'; // system | light | dark
-  String colorStyleKey = 'vivid'; // vivid | soft | tinted | monochrome
+  String colorStyleKey = 'tinted'; // vivid | soft | tinted | monochrome
   String glassQualityKey = 'standard'; // standard | ultra | off
   bool pureBlack = false;
 
@@ -340,6 +369,20 @@ class RouterStore extends ChangeNotifier {
   NetworkShareState networkShare = const NetworkShareState();
   List<PluginRuntime> plugins = const [];
   List<InstalledRouterApp> installedApps = const [];
+  // Display-only install hints. They never supply service state or credentials.
+  Set<String> appInstallHints = const {};
+  static const _appHintIds = {
+    'openclash',
+    ...pluginIds,
+    'passwall',
+    'passwall2',
+    'homeproxy',
+    'samba',
+    'samba4',
+    'ksmbd',
+    'uuplugin',
+    'uugamebooster',
+  };
   ProxyOutboundIpInfo? proxyOutboundIp;
   int _appsRequest = 0;
   bool loadingApps = false;
@@ -379,7 +422,95 @@ class RouterStore extends ChangeNotifier {
   });
 
   MaofanReleaseInfo? maofanLatestRelease;
+  MaofanUpgradeStatus? maofanUpgradeProgress;
+  Timer? _upgradePoll;
+
+  void trackMaofanUpgrade(MaofanUpgradeStatus status) {
+    _upgradePoll?.cancel();
+    final generation = _sessionGen;
+    var retries = 0;
+    void publish(MaofanUpgradeStatus state) {
+      maofanUpgradeProgress = state;
+      if (state.isDone) {
+        if (state.version.isNotEmpty) maofanInstalledVersion = state.version;
+        unawaited(refreshSnapshot(includeHistory: false));
+      }
+      _bumpSnapshot();
+    }
+
+    Future<void> poll() async {
+      final previous = maofanUpgradeProgress;
+      if (_disposed || generation != _sessionGen || previous == null) return;
+      MaofanUpgradeStatus next;
+      try {
+        next = await fetchMaofanUpgradeStatus();
+        retries = 0;
+      } catch (_) {
+        final retry = ++retries <= 8;
+        next = MaofanUpgradeStatus(
+          ok: retry,
+          state: retry ? 'running' : 'error',
+          step: previous.step,
+          total: previous.total,
+          percent: previous.percent,
+          version: previous.version,
+          log: previous.log,
+          message: retry
+              ? tr("路由器正在重载 rpcd 服务，等待恢复连接（{0}/8）…", [retries])
+              : tr("轮询升级状态超时，请刷新确认路由器状态"),
+        );
+      }
+      if (_disposed ||
+          generation != _sessionGen ||
+          previous != maofanUpgradeProgress) {
+        return;
+      }
+      publish(next);
+      if (next.isRunning) {
+        _upgradePoll = Timer(
+          Duration(milliseconds: retries == 0 ? 1000 : 1500),
+          poll,
+        );
+      }
+    }
+
+    publish(status);
+    if (status.isRunning) {
+      _upgradePoll = Timer(const Duration(milliseconds: 900), poll);
+    }
+  }
+
   bool checkingMaofanUpdate = false;
+  bool _autoCheckedMaofan = false;
+  bool get autoCheckMaofan => prefs.getBool('autoCheckMaofan', fallback: true);
+  bool get hasMaofanUpdate =>
+      !maofanMissing &&
+      maofanInstalledVersion.isNotEmpty &&
+      maofanLatestRelease != null &&
+      compareSemver(maofanLatestRelease!.version, maofanInstalledVersion) > 0;
+
+  Future<void> setAutoCheckMaofan(bool value) async {
+    await prefs.setBool('autoCheckMaofan', value);
+    if (_disposed) return;
+    _bumpSnapshot();
+    if (value && loggedIn && !maofanMissing && !checkingMaofanUpdate) {
+      await checkMaofanUpdate();
+    }
+  }
+
+  void _checkMaofanOnConnect() {
+    if (maofanMissing ||
+        _autoCheckedMaofan ||
+        !autoCheckMaofan ||
+        !loggedIn ||
+        checkingMaofanUpdate ||
+        !prefs.isNativeAvailable) {
+      return;
+    }
+    _autoCheckedMaofan = true;
+    unawaited(checkMaofanUpdate(fromSnapshot: true));
+  }
+
   String? maofanUpdateCheckError;
   bool offloadNoticeDismissed = false;
 
@@ -485,6 +616,8 @@ class RouterStore extends ChangeNotifier {
         activeProfile?.normalizedBaseUrl == profile.normalizedBaseUrl
         ? activeProfile
         : null;
+    next.runtimeSshProfileProvider = () =>
+        next.sshProfileProvider?.call() == null ? null : terminalProfile;
     final old = _client;
     _client = next;
     if (identical(old, next)) return;
@@ -719,7 +852,11 @@ class RouterStore extends ChangeNotifier {
     seedArgb = prefs.getInt('seedArgb', fallback: 0xFF2F6BFF).toUnsigned(32);
     languageKey = prefs.getString('language', fallback: 'system');
     themeModeKey = prefs.getString('themeMode', fallback: 'system');
-    colorStyleKey = prefs.getString('colorStyle', fallback: 'vivid');
+    if (!prefs.getBool('tintedDefaultApplied')) {
+      await prefs.setString('colorStyle', 'tinted');
+      await prefs.setBool('tintedDefaultApplied', true);
+    }
+    colorStyleKey = prefs.getString('colorStyle', fallback: 'tinted');
     glassQualityKey = prefs.getString('glassQuality', fallback: 'standard');
     pureBlack = prefs.getBool('pureBlack', fallback: false);
 
@@ -898,6 +1035,10 @@ class RouterStore extends ChangeNotifier {
                   InstalledRouterApp.fromJson(asMap(raw)),
             ].where((a) => a.id.isNotEmpty && !dedicatedIds.contains(a.id)).toList(growable: false);
           }
+          appInstallHints = asList(m['proxyAppIds'])
+              .whereType<String>()
+              .where((id) => id == 'openclash' || pluginIds.contains(id))
+              .toSet();
           appsEverLoaded = true;
         }
       } catch (_) {}
@@ -929,23 +1070,29 @@ class RouterStore extends ChangeNotifier {
     }
   });
 
-  Future<void> _persistAppsCache({required String profileId}) => AppLogger.instance.trace('router.persistAppsCache', () async {
-    if (_disposed) return;
-    try {
-      await prefs.setString(
-        _appsCacheKey(profileId),
-        jsonEncode({
-          'passWall': passWall.toJson(),
-          'homeProxy': homeProxy.toJson(),
-          'networkShare': networkShare.toJson(),
-          'uuBooster': uuBooster.toJson(),
-          'installedApps': [for (final a in installedApps) a.toJson()],
-        }),
-      );
-    } catch (e) {
-      AppLogger.instance.failure('cache.encode', e);
-    }
-  });
+  Future<void> _persistAppsCache({required String profileId}) =>
+      AppLogger.instance.trace('router.persistAppsCache', () async {
+        if (_disposed) return;
+        try {
+          await prefs.setString(
+            _appsCacheKey(profileId),
+            jsonEncode({
+              'passWall': passWall.toJson(),
+              'homeProxy': homeProxy.toJson(),
+              'networkShare': networkShare.toJson(),
+              'uuBooster': uuBooster.toJson(),
+              'installedApps': [for (final a in installedApps) a.toJson()],
+              'proxyAppIds': [
+                if (openClash.installed) 'openclash',
+                for (final plugin in plugins)
+                  if (pluginIds.contains(plugin.id)) plugin.id,
+              ],
+            }),
+          );
+        } catch (e) {
+          AppLogger.instance.failure('cache.encode', e);
+        }
+      });
 
   Future<void> _clearProfileCache(String profileId) => AppLogger.instance.trace('router.clearProfileCache', () async {
     await Future.wait([prefs.remove(_snapshotCacheKey(profileId)), prefs.remove(_appsCacheKey(profileId)),
@@ -1185,6 +1332,7 @@ class RouterStore extends ChangeNotifier {
       autoConnecting = false;
       maofanMissing = detectedMaofanMissing;
       _ingestSnapshot(initSnap.snapshot);
+      _checkMaofanOnConnect();
       lastUpdated = DateTime.now();
       if (!detectedMaofanMissing) {
         unawaited(
@@ -1208,7 +1356,7 @@ class RouterStore extends ChangeNotifier {
       if (!_intentCurrent(intent)) return (ok: false, message: tr("已取消"));
       // Silently pre-warm Apps status & Proxy Outbound IP in background so
       // Apps tab & Home's OpenClash/PassWall cards are always fresh!
-      unawaited(refreshApps());
+      if (!loadingApps) unawaited(refreshApps());
       AppLogger.instance.event('router.connected', {'maofan': !detectedMaofanMissing});
       return (
         ok: true,
@@ -1561,67 +1709,74 @@ class RouterStore extends ChangeNotifier {
   /// client until the target router passes login.
   Future<ActionResult> switchRouterProfile(RouterProfile profile) =>
       AppLogger.instance.trace('router.switchRouterProfile', () async {
-    final intent = ++_authIntent;
-    loggingIn = false;
-    _autoReconnectTimer?.cancel();
-    var saved = _normalizedProfile(profile);
-    final old = _profileById(saved.id);
-    final endpointChanged = old != null && old.normalizedBaseUrl != saved.normalizedBaseUrl;
-    _pushBusy(true);
-    UbusClient? candidate;
-    try {
-      var pin = saved.tlsCertSha256;
-      final probe = await _client.probeLogin(
-        baseUrl: saved.normalizedBaseUrl,
-        username: saved.username,
-        password: saved.password,
-        requireMaoFan: false,
-        demoBackend: saved.isDemo ? demoBackendFor(saved) : null,
-        pinnedTlsSha256: pin,
-        onPinTlsFingerprint: (fp) {
-          if (_intentCurrent(intent)) pin = fp;
-        },
-      );
-      candidate = probe.client;
-      if (!_intentCurrent(intent)) return (ok: false, message: tr("已取消"));
-      if (!probe.ok || candidate == null) return (
-        ok: false, message: tr("切换失败，保留当前会话：{0}", [probe.message]),
-      );
-      saved = saved.copyWith(tlsCertSha256: pin);
-      _prepareSessionChange();
-      _activateAuthenticatedClient(candidate, saved);
-      candidate = null;
-      _storeProfile(saved);
-      activeProfileId = saved.id;
-      host = saved.normalizedBaseUrl;
-      username = saved.username;
-      savedPassword = rememberPassword ? saved.password : '';
-      _resetRuntimeSessionState(clearSelectedWan: true);
-      final clear = _clearChangedEndpoint(saved.id, endpointChanged);
-      if (!endpointChanged) _hydrateProfileCache(saved.id);
-      loggedIn = true;
-      loggingIn = false;
-      autoConnecting = false;
-      _bumpProfiles();
-      _bumpApp();
-      _bumpSnapshot();
-      _bumpNetwork();
-      _bumpSystem();
-      _bumpApps();
-      startPolling();
-      final persist = Future.wait([prefs.setString('host', host), prefs.setString('username', username), _persistProfiles(), clear]);
-      await persist;
-      if (!_intentCurrent(intent)) return (ok: false, message: tr("已取消"));
-      await refreshSnapshot(includeHistory: true);
-      if (!_intentCurrent(intent)) return (ok: false, message: tr("已取消"));
-      unawaited(refreshApps());
-      final label = saved.name.trim().isNotEmpty ? saved.name.trim() : saved.displayAddress;
-      return (ok: true, message: tr("已切换到 {0}", [label]));
-    } finally {
-      candidate?.dispose();
-      if (!_disposed) _pushBusy(false);
-    }
-  });
+        final intent = ++_authIntent;
+        loggingIn = false;
+        _autoReconnectTimer?.cancel();
+        var saved = _normalizedProfile(profile);
+        final old = _profileById(saved.id);
+        final endpointChanged =
+            old != null && old.normalizedBaseUrl != saved.normalizedBaseUrl;
+        _pushBusy(true);
+        UbusClient? candidate;
+        try {
+          var pin = saved.tlsCertSha256;
+          final probe = await _client.probeLogin(
+            baseUrl: saved.normalizedBaseUrl,
+            username: saved.username,
+            password: saved.password,
+            requireMaoFan: false,
+            demoBackend: saved.isDemo ? demoBackendFor(saved) : null,
+            pinnedTlsSha256: pin,
+            onPinTlsFingerprint: (fp) {
+              if (_intentCurrent(intent)) pin = fp;
+            },
+          );
+          candidate = probe.client;
+          if (!_intentCurrent(intent)) return (ok: false, message: tr("已取消"));
+          if (!probe.ok || candidate == null)
+            return (ok: false, message: tr("切换失败，保留当前会话：{0}", [probe.message]));
+          saved = saved.copyWith(tlsCertSha256: pin);
+          _prepareSessionChange();
+          _activateAuthenticatedClient(candidate, saved);
+          candidate = null;
+          _storeProfile(saved);
+          activeProfileId = saved.id;
+          host = saved.normalizedBaseUrl;
+          username = saved.username;
+          savedPassword = rememberPassword ? saved.password : '';
+          _resetRuntimeSessionState(clearSelectedWan: true);
+          final clear = _clearChangedEndpoint(saved.id, endpointChanged);
+          if (!endpointChanged) _hydrateProfileCache(saved.id);
+          loggedIn = true;
+          loggingIn = false;
+          autoConnecting = false;
+          _bumpProfiles();
+          _bumpApp();
+          _bumpSnapshot();
+          _bumpNetwork();
+          _bumpSystem();
+          _bumpApps();
+          startPolling();
+          final persist = Future.wait([
+            prefs.setString('host', host),
+            prefs.setString('username', username),
+            _persistProfiles(),
+            clear,
+          ]);
+          await persist;
+          if (!_intentCurrent(intent)) return (ok: false, message: tr("已取消"));
+          await refreshSnapshot(includeHistory: true);
+          if (!_intentCurrent(intent)) return (ok: false, message: tr("已取消"));
+          if (!loadingApps) unawaited(refreshApps());
+          final label = saved.name.trim().isNotEmpty
+              ? saved.name.trim()
+              : saved.displayAddress;
+          return (ok: true, message: tr("已切换到 {0}", [label]));
+        } finally {
+          candidate?.dispose();
+          if (!_disposed) _pushBusy(false);
+        }
+      });
 
   Future<void> logout({bool forgetPassword = false}) => AppLogger.instance.trace('router.logout', () async {
     final intent = ++_authIntent;
@@ -1682,6 +1837,7 @@ class RouterStore extends ChangeNotifier {
     networkShare = const NetworkShareState();
     plugins = const [];
     installedApps = const [];
+    appInstallHints = const {};
     loadingApps = false;
     proxyOutboundIp = null;
     appsEverLoaded = false;
@@ -1689,6 +1845,9 @@ class RouterStore extends ChangeNotifier {
     routerPackages = const [];
     packageMounts = const [];
     realtimeStats = const RealtimeStatsSnapshot();
+    _upgradePoll?.cancel();
+    maofanUpgradeProgress = null;
+    _autoCheckedMaofan = false;
     maofanInstalledVersion = '';
     maofanMissing = false;
     computedCpuPercent = null;
@@ -1824,11 +1983,15 @@ class RouterStore extends ChangeNotifier {
       maofanMissing = res.native;
       _ingestSnapshot(res.snapshot);
       if (changed) {
+        _autoCheckedMaofan = false;
+        maofanInstalledVersion = '';
+        maofanLatestRelease = null;
         connections = null;
         _syncConnectionsTimer();
         _bumpConnections();
         _bumpApp();
       }
+      _checkMaofanOnConnect();
       if (res.snapshot.update.version.isNotEmpty && maofanInstalledVersion.isEmpty) {
         maofanInstalledVersion = res.snapshot.update.version;
       }
@@ -2150,13 +2313,12 @@ class RouterStore extends ChangeNotifier {
     if (showIndicator) _pushBusy(true);
     _bumpNetwork();
     try {
-      final devs = await activeClient
+      final devices = activeClient
           .fetchDeviceStatuses()
           .catchError((Object e) {
             AppLogger.instance.failure('sync.devices.fallback', e);
             return prevDevs;
           });
-      if (_disposed || gen != _sessionGen) return;
       final results = await Future.wait<Object?>([
         activeClient
             .fetchWifiConfigs(snapshot?.radios ?? const [])
@@ -2165,7 +2327,7 @@ class RouterStore extends ChangeNotifier {
             return prevWifi;
           }),
         activeClient
-            .fetchNetworkInterfaces(deviceStatuses: devs)
+            .fetchNetworkInterfaces(deviceStatuses: devices)
             .catchError((Object e) {
             AppLogger.instance.failure('sync.interfaces.fallback', e);
             return prevIfaces;
@@ -2181,6 +2343,7 @@ class RouterStore extends ChangeNotifier {
             return prevUpnp ?? const UpnpConfig();
           }),
       ]);
+      final devs = await devices;
       if (_disposed || gen != _sessionGen) return;
       deviceStatuses = devs;
       wifiConfigs = results[0]! as List<WifiConfigItem>;
@@ -2214,19 +2377,19 @@ class RouterStore extends ChangeNotifier {
     }
     if (showIndicator) _pushBusy(true);
     try {
-      final devs = await activeClient
+      final devices = activeClient
           .fetchDeviceStatuses()
           .catchError((Object e) {
             AppLogger.instance.failure('sync.devices.fallback', e);
             return prevDevs;
           });
-      if (_disposed || gen != _sessionGen) return;
       final ifaces = await activeClient
-          .fetchNetworkInterfaces(deviceStatuses: devs)
+          .fetchNetworkInterfaces(deviceStatuses: devices)
           .catchError((Object e) {
             AppLogger.instance.failure('sync.interfaces.fallback', e);
             return prevIfaces;
           });
+      final devs = await devices;
       if (_disposed || gen != _sessionGen) return;
       deviceStatuses = devs;
       interfaces = ifaces;
@@ -2316,16 +2479,27 @@ class RouterStore extends ChangeNotifier {
   // ==================== Apps (OpenClash & Network Share) ====================
 
   int _pluginRead = 0;
+  ({int session, Future<bool> result})? _proxyPanelLoad;
 
-  /// Refresh only the proxy app family on panel entry. A later global or
-  /// scoped load wins for plugin state, without clobbering other Apps cards.
-  Future<bool> refreshProxyPlugins() async {
-    if (!loggedIn || autoConnecting || _disposed) return false;
-    final gen = _sessionGen, ticket = ++_pluginRead;
+  Future<bool> refreshProxyPlugins() {
+    if (!loggedIn || autoConnecting || _disposed) return Future.value(false);
+    final gen = _sessionGen;
+    final active = _proxyPanelLoad;
+    if (active?.session == gen) return active!.result;
+    late final Future<bool> result;
+    result = _loadProxyPanelStates(gen).whenComplete(() {
+      if (identical(_proxyPanelLoad?.result, result)) _proxyPanelLoad = null;
+    });
+    _proxyPanelLoad = (session: gen, result: result);
+    return result;
+  }
+
+  Future<bool> _loadProxyPanelStates(int gen) async {
     final client = _client;
-    final detected = await client.pluginStates(await client.fetchInitRows(pluginIds));
+    final detected = await client.fetchInitRows(pluginIds)
+        .then(client.pluginStates).timeout(const Duration(seconds: 12));
     if (_disposed || gen != _sessionGen || !identical(client, _client)) return false;
-    if (ticket != _pluginRead) return false;
+    ++_pluginRead;
     plugins = [
       ...detected,
       // Keep menu-only discoveries visible but never promote them to trusted.
@@ -2353,98 +2527,238 @@ class RouterStore extends ChangeNotifier {
     appsError = null;
     if (showIndicator) _pushBusy(true);
     _bumpApps();
-    try {
-      final svcs = await activeClient
-          .fetchServices()
-          .catchError((Object e) {
-            AppLogger.instance.failure('apps.services.fallback', e);
-            return const <RouterService>[];
-          });
-      if (!isCurrent()) {
-        AppLogger.instance.event('apps.stale', {'request': request, 'latest': _appsRequest});
+    final discovered = {...appInstallHints};
+    final checked = <String>{};
+    final dedicatedMenus = <String>{};
+    List<PluginRuntime>? verifiedPlugins;
+
+    void publish() {
+      if (!isCurrent()) return;
+      appInstallHints = discovered.difference(checked);
+      _bumpApps();
+    }
+
+    void noticeInstalled(Iterable<String> ids) {
+      discovered.addAll(ids.where(_appHintIds.contains));
+      publish();
+    }
+
+    void updatePlugins() {
+      final detected = verifiedPlugins;
+      if (detected == null || pluginRead != _pluginRead ||
+          _proxyPanelLoad?.session == gen) return;
+      plugins = [
+        ...detected,
+        if (dedicatedMenus.contains('momo') &&
+            !detected.any((p) => p.id == 'momo'))
+          const PluginRuntime('momo', message: '无法确认服务归属'),
+        if (dedicatedMenus.any((id) => id != 'momo') &&
+            !detected.any((p) => p.id != 'momo'))
+          PluginRuntime(
+            dedicatedMenus.contains('nikki') ? 'nikki' : 'nikkic',
+            conflict: dedicatedMenus.containsAll({'nikki', 'nikkic'}),
+            message: '无法确认服务归属',
+          ),
+      ];
+    }
+
+    // The raw init table is enough to start app reads. Firewall and HomeProxy
+    // service enrichment can finish independently for the system screen.
+    final initRows = Completer<List<RouterService>>();
+    final menusReady = Completer<Set<String>>();
+    // rc.list without a name may run every init script on the router. Once
+    // LuCI identifies a dedicated app, request just that app's service rows.
+    // The full inventory still supplies generic entries and older backends.
+    Future<List<RouterService>> rowsFor(Set<String> ids) async {
+      if (initRows.isCompleted || ids.isEmpty) return initRows.future;
+      final hints = await Future.any([
+        menusReady.future,
+        initRows.future.then((_) => const <String>{}),
+      ]);
+      if (!isCurrent() || initRows.isCompleted || !ids.any(hints.contains)) {
+        return initRows.future;
+      }
+      return Future.any([
+        initRows.future,
+        activeClient.fetchInitRows(ids).then(
+          (rows) => rows.isEmpty ? initRows.future : Future.value(rows),
+          onError: (Object _) => initRows.future,
+        ),
+      ]);
+    }
+
+    final systemServices = activeClient
+        .fetchServices(
+          onInitRows: (rows) {
+            if (!initRows.isCompleted) {
+              initRows.complete(rows);
+              if (isCurrent()) noticeInstalled(rows.map((row) => row.name));
+            }
+          },
+        ).timeout(const Duration(seconds: 9))
+        .then(
+          (rows) {
+            if (!initRows.isCompleted) initRows.complete(rows);
+            if (isCurrent() && rows.isNotEmpty) services = rows;
+          },
+          onError: (Object e, StackTrace stack) {
+            AppLogger.instance.failure('apps.services.fallback', e, stack);
+            if (!initRows.isCompleted) initRows.complete(const []);
+          },
+        );
+
+    Future<void> update<T>(
+      String source,
+      Future<T> Function(List<RouterService>) read,
+      void Function(T) apply, {
+      Set<String> ids = const {},
+    }) async {
+      try {
+        final rows = await rowsFor(ids);
+        if (!isCurrent()) return;
+        final result = await read(rows).timeout(const Duration(seconds: 12));
+        if (!isCurrent()) return;
+        apply(result);
+      } catch (e, stack) {
+        AppLogger.instance.failure('apps.$source.fallback', e, stack);
         return;
+      } finally {
+        if (isCurrent()) {
+          checked.addAll(ids);
+          publish();
+        }
       }
-      if (svcs.isNotEmpty) {
-        services = svcs;
+    }
+
+    // Directory listings provide names before slower menu and service probes.
+    var readingMenus = true;
+    final menuInventory = activeClient
+        .fetchInstalledRouterApps(
+          initRows.future,
+          dedicatedMenus: dedicatedMenus,
+          onMenuInventory: (ids, menuApps) {
+            if (!isCurrent() || !readingMenus) return;
+            menusReady.complete(ids);
+            final known = installedApps.map((app) => app.id).toSet();
+            installedApps = [
+              ...installedApps,
+              for (final app in menuApps)
+                if (!known.contains(app.id)) app,
+            ];
+            updatePlugins();
+            noticeInstalled(ids);
+          },
+        ).timeout(const Duration(seconds: 12))
+        .then(
+          (items) {
+            readingMenus = false;
+            if (!isCurrent()) return;
+            installedApps = items;
+            publish();
+          },
+          onError: (Object e, StackTrace stack) {
+            readingMenus = false;
+            AppLogger.instance.failure('apps.installedApps.fallback', e, stack);
+          },
+        );
+
+    Future<OpenClashSummary> Function()? loadVersions;
+    final binding = activeClient.authBinding;
+    Future<void> enrichOpenClash(OpenClashSummary status) async {
+      final load = loadVersions;
+      if (load == null) return;
+      try {
+        final labels = await load().timeout(const Duration(seconds: 10));
+        if (!isCurrent() || activeClient.authBinding != binding ||
+            !identical(activeClient, _client) ||
+            !openClash.installed || openClash.owner != status.owner) {
+          return;
+        }
+        // A panel opened in the meantime may have fresher status or credentials.
+        openClash = openClash.copyWith(
+          pluginVersion: labels.pluginVersion,
+          coreVersion: identical(openClash, status)
+              ? labels.coreVersion : openClash.coreVersion ?? labels.coreVersion,
+        );
+        _bumpApps();
+      } catch (error) {
+        AppLogger.instance.failure('apps.openClash.versions', error);
       }
-      final dedicatedMenus = <String>{};
-      final res = await Future.wait<Object>([
-        activeClient
-            .fetchOpenClashSummary(
-              svcs,
-              previous: openClash,
-              forceVersionProbe: forceVersionProbe,
-            )
-            .catchError((Object e) {
-              AppLogger.instance.failure('apps.openClash.fallback', e);
-              return const OpenClashSummary();
-            }),
-        activeClient
-            .fetchPassWallSummary(svcs, previous: passWall)
-            .catchError((Object e) {
-              AppLogger.instance.failure('apps.passWall.fallback', e);
-              return passWall;
-            }),
-        activeClient
-            .fetchHomeProxySummary(svcs, previous: homeProxy)
-            .catchError((Object e) {
-              AppLogger.instance.failure('apps.homeProxy.fallback', e);
-              return homeProxy;
-            }),
-        activeClient
-            .fetchNetworkShareState(svcs)
-            .catchError((Object e) {
-              AppLogger.instance.failure('apps.networkShare.fallback', e);
-              return networkShare;
-            }),
-        activeClient
-            .fetchUuBooster(
-              svcs,
-              preferred: uuBooster.installed ? uuBooster.configName : null,
-            )
-            .catchError((Object e) {
-              AppLogger.instance.failure('apps.uuBooster.fallback', e);
-              return uuBooster;
-            }),
-        activeClient
-            .fetchInstalledRouterApps(svcs, dedicatedMenus: dedicatedMenus)
-            .catchError((Object e) {
-              AppLogger.instance.failure('apps.installedApps.fallback', e);
-              return installedApps;
-            }),
-        activeClient.pluginStates(svcs).catchError((_) => const <PluginRuntime>[]),
+    }
+
+    try {
+      await Future.wait<void>([
+        systemServices,
+        menuInventory,
+        update(
+          'openClash',
+          (rows) => activeClient
+              .fetchOpenClashSummary(
+                rows,
+                previous: openClash,
+                forceVersionProbe: forceVersionProbe,
+                deferVersions: (load) => loadVersions = load,
+              )
+              .catchError((Object e) {
+                AppLogger.instance.failure('apps.openClash.fallback', e);
+                return const OpenClashSummary();
+              }),
+          (next) {
+            if (!next.running ||
+                next.owner != openClash.owner ||
+                next.dashboardPort != openClash.dashboardPort) {
+              proxyOutboundIp = null;
+              _lastProxyIpFetchAt = null;
+            }
+            openClash = next;
+            if (next.installed) unawaited(enrichOpenClash(next));
+          },
+          ids: const {'openclash'},
+        ),
+        update(
+          'passWall',
+          (rows) => activeClient.fetchPassWallSummary(rows, previous: passWall),
+          (next) => passWall = next,
+          ids: const {'passwall', 'passwall2'},
+        ),
+        update(
+          'homeProxy',
+          (rows) =>
+              activeClient.fetchHomeProxySummary(rows, previous: homeProxy),
+          (next) => homeProxy = next,
+          ids: const {'homeproxy'},
+        ),
+        update(
+          'networkShare',
+          activeClient.fetchNetworkShareState,
+          (next) => networkShare = next,
+          ids: const {'samba', 'samba4', 'ksmbd'},
+        ),
+        update(
+          'uuBooster',
+          (rows) => activeClient.fetchUuBooster(
+            rows,
+            preferred: uuBooster.installed ? uuBooster.configName : null,
+          ),
+          (next) => uuBooster = next,
+          ids: const {'uuplugin', 'uugamebooster'},
+        ),
+        update(
+          'proxyPlugins',
+          (rows) => activeClient.pluginStates(rows).catchError((Object e) {
+            AppLogger.instance.failure('apps.proxyPlugins.fallback', e);
+            return const <PluginRuntime>[];
+          }),
+          (next) {
+            verifiedPlugins = next;
+            updatePlugins();
+          },
+          ids: pluginIds,
+        ),
       ]);
       if (!isCurrent()) {
         AppLogger.instance.event('apps.stale', {'request': request, 'latest': _appsRequest});
         return;
-      }
-      final nextClash = res[0] as OpenClashSummary;
-      if (!nextClash.running || nextClash.owner != openClash.owner ||
-          nextClash.dashboardPort != openClash.dashboardPort) {
-        proxyOutboundIp = null;
-        _lastProxyIpFetchAt = null;
-      }
-      openClash = nextClash;
-      passWall = res[1] as PassWallSummary;
-      homeProxy = res[2] as HomeProxySummary;
-      networkShare = res[3] as NetworkShareState;
-      uuBooster = res[4] as UuBooster;
-      installedApps = res[5] as List<InstalledRouterApp>;
-      final detected = res[6] as List<PluginRuntime>;
-      // A visible LuCI menu alone does not grant control or prove a process.
-      if (pluginRead == _pluginRead) {
-        plugins = [
-          ...detected,
-          if (dedicatedMenus.contains('momo') && !detected.any((p) => p.id == 'momo'))
-            const PluginRuntime('momo', message: '无法确认服务归属'),
-          if (dedicatedMenus.any((id) => id != 'momo') &&
-              !detected.any((p) => p.id != 'momo'))
-            PluginRuntime(
-              dedicatedMenus.contains('nikki') ? 'nikki' : 'nikkic',
-              conflict: dedicatedMenus.containsAll({'nikki', 'nikkic'}),
-              message: '无法确认服务归属',
-            ),
-        ];
       }
       appsEverLoaded = true;
       unawaited(_persistAppsCache(profileId: profId));
@@ -2718,7 +3032,11 @@ class RouterStore extends ChangeNotifier {
             'plugin': expected.id,
             'action': action,
           });
-          var target = await client.verifyPlugin(expected);
+          // Starting may write UCI before calling controlService. For a
+          // stop/restart, controlService already checks the live owner.
+          var target = action == 'start' || client.isDemo
+              ? await client.verifyPlugin(expected)
+              : expected;
           if (!current()) throw StateError('session');
           if (action == 'start' && target.enabled == false && !client.isDemo) {
             await client.uciSetValues(target.id, 'config', {'enabled': '1'});
@@ -3468,7 +3786,7 @@ class RouterStore extends ChangeNotifier {
     MaofanReleaseInfo? release,
     bool hasUpdate,
     String message,
-  })> checkMaofanUpdate() => AppLogger.instance.trace('router.checkMaofanUpdate', () async {
+  })> checkMaofanUpdate({bool fromSnapshot = false}) => AppLogger.instance.trace('router.checkMaofanUpdate', () async {
     if (!loggedIn || _disposed) {
       return (
         ok: false,
@@ -3485,7 +3803,10 @@ class RouterStore extends ChangeNotifier {
     _bumpSnapshot();
 
     try {
-      String installed = await activeClient.detectMaofanInstalledVersion();
+      String installed = fromSnapshot ? snapshot?.update.version.trim() ?? '' : '';
+      if (installed.isEmpty) {
+        installed = await activeClient.detectMaofanInstalledVersion();
+      }
       if (installed.isEmpty && activeDemoBackend != null) {
         installed = snapshot?.update.version.trim() ?? '';
       }
@@ -3586,7 +3907,7 @@ class RouterStore extends ChangeNotifier {
         message: tr("应用已退出"),
       );
     }
-    if (checkingAppUpdate) {
+    if (checkingAppUpdate || appDownload.busy) {
       return (
         ok: false,
         hasUpdate: hasAppUpdate,
@@ -3619,7 +3940,14 @@ class RouterStore extends ChangeNotifier {
           message: msg,
         );
       }
-      latestAppRelease = release;
+      if (!appDownload.busy) {
+        latestAppRelease = release;
+        appDownload.select(
+          url: hasAppUpdate ? (isIOSAppUpdate ? release.ipaDownloadUrl : release.apkDownloadUrl) : null,
+          digest: isIOSAppUpdate ? release.ipaDigest : release.apkDigest,
+          ios: isIOSAppUpdate,
+        );
+      }
       appUpdateCheckError = null;
       lastAppUpdateCheckedAt = DateTime.now();
       final update = hasAppUpdate;
@@ -3834,6 +4162,8 @@ class RouterStore extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _invalidatePluginSession();
+    _upgradePoll?.cancel();
+    appDownload.dispose();
     sessionRevision.dispose();
     _cancelAutoReconnect();
     stopPolling();

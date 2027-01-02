@@ -63,6 +63,7 @@ class RuntimeSshLease {
     required String command,
     required Duration timeout,
     String? input,
+    Future<void> Function(SSHClient)? verifyClient,
   }) async {
     if (!current() || profile.sshHostKeySha256.trim().isEmpty) {
       throw const SshServiceException('SSH 身份已变更');
@@ -71,7 +72,11 @@ class RuntimeSshLease {
     _scope = binding;
     final generation = _generation;
     final opening = _flight ??= service
-        .connectClient(profile, persistHostKey: false)
+        .connectClient(
+          profile,
+          persistHostKey: false,
+          verifyClient: verifyClient,
+        )
         .then((c) {
           if (generation != _generation || !current()) {
             c.close().ignore();
@@ -123,6 +128,18 @@ class RuntimeSshLease {
 /// Native Dart SSH connector for OpenWrt/ImmortalWrt (password + PEM/OpenSSH key auth).
 class SshService {
   const SshService();
+
+  // Compare in memory only. The values must never be written to logs.
+  static Object connectionSettings(RouterProfile p) => (
+    p.id,
+    p.sshHost,
+    p.sshPort,
+    p.username,
+    p.sshAuthMode,
+    p.password,
+    p.sshPrivateKey,
+    p.sshPassphrase,
+  );
 
   /// Optional global TOFU callback invoked the first time an SSH host key is
   /// verified for a router profile without a pinned fingerprint.
@@ -196,6 +213,7 @@ class SshService {
     RouterProfile profile, {
     Duration timeout = const Duration(seconds: 9),
     bool persistHostKey = true,
+    Future<void> Function(SSHClient)? verifyClient,
   }) => AppLogger.instance.trace('ssh.connectClient', () async {
     final host = profile.sshHost;
     if (host.isEmpty) {
@@ -248,18 +266,19 @@ class SshService {
         keepAliveInterval: const Duration(seconds: 15),
       );
       await client.authenticated.timeout(timeout);
+      await verifyClient?.call(client);
       if (persistHostKey && observedHostKey != null) onPinHostKey?.call(profile, observedHostKey!);
       return client;
     } on SshServiceException {
-      client?.close();
+      client?.close().ignore();
       socket?.destroy();
       rethrow;
     } on TimeoutException {
-      client?.close();
+      client?.close().ignore();
       socket?.destroy();
       throw SshServiceException('SSH 连接 $host:$port 超时');
     } on SSHAuthFailError {
-      client?.close();
+      client?.close().ignore();
       socket?.destroy();
       throw SshServiceException(
         profile.sshAuthMode == SshAuthMode.privateKey
@@ -267,17 +286,17 @@ class SshService {
             : 'SSH 用户名或密码认证失败',
       );
     } on SSHAuthAbortError catch (e) {
-      client?.close();
+      client?.close().ignore();
       socket?.destroy();
       throw SshServiceException('SSH 认证被中止：${e.message}');
     } on SocketException catch (e) {
-      client?.close();
+      client?.close().ignore();
       socket?.destroy();
       throw SshServiceException(
         '无法连接到 SSH $host:$port：${e.osError?.message ?? e.message}',
       );
     } catch (e) {
-      client?.close();
+      client?.close().ignore();
       socket?.destroy();
       if (hostKeyMismatch != null) {
         throw const SshServiceException(
@@ -324,7 +343,7 @@ class SshService {
         latencyMs: sw.elapsedMilliseconds,
       );
     } finally {
-      client?.close();
+      client?.close().ignore();
     }
   });
 
@@ -334,10 +353,11 @@ class SshService {
     String command, {
     String? stdinText,
     Duration timeout = const Duration(seconds: 20),
+    Future<void> Function(SSHClient)? verifyClient,
   }) => AppLogger.instance.trace('ssh.runCommand', () async {
     SSHClient? client;
     try {
-      client = await connectClient(profile);
+      client = await connectClient(profile, verifyClient: verifyClient);
       final session = await client.execute(command).timeout(timeout);
       if (stdinText != null) {
         session.stdin.add(Uint8List.fromList(utf8.encode(stdinText)));
@@ -394,25 +414,26 @@ class SshService {
     RouterProfile profile, {
     required String remoteHost,
     required int remotePort,
+    required Future<void> Function(SSHClient) verifyClient,
+    required Future<void> Function() verifyTarget,
     void Function()? onClosed,
   }) => AppLogger.instance.trace('ssh.openLocalTunnel', () async {
-    final client = await connectClient(profile);
+    final client = await connectClient(profile, verifyClient: verifyClient);
     ServerSocket? server;
     try {
       server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
       return SshLocalTunnel._(
-        routerProfileId: profile.id,
-        routerHost: profile.sshHost,
-        routerPort: profile.sshPort,
+        profile,
         client: client,
         server: server,
         remoteHost: remoteHost,
         remotePort: remotePort,
+        verifyTarget: verifyTarget,
         onClosed: onClosed,
       );
     } catch (e) {
+      client.close().ignore();
       await server?.close();
-      client.close();
       throw SshServiceException('建立 SSH 端口转发隧道失败：$e');
     }
   });
@@ -420,31 +441,29 @@ class SshService {
 
 /// Active local-to-remote SSH port forwarder (`127.0.0.1:localPort` -> router).
 class SshLocalTunnel {
-  SshLocalTunnel._({
-    required this.routerProfileId,
-    required this.routerHost,
-    required this.routerPort,
+  SshLocalTunnel._(
+    this._profile, {
     required this._client,
     required this._server,
     required this.remoteHost,
     required this.remotePort,
+    required this.verifyTarget,
     this.onClosed,
   }) {
     _sub = _server.listen(_handleSocket, onError: (_) {});
     // Watch underlying SSH lifecycle so abrupt drops immediately tear down
     // the local listener and notify callers instead of leaving a dead port.
-    _client.done.whenComplete(() {
-      unawaited(close());
-    });
+    unawaited(
+      _client.done.then((_) => close(), onError: (Object _) => close()),
+    );
   }
 
   final SSHClient _client;
   final ServerSocket _server;
-  final String routerProfileId;
-  final String routerHost;
-  final int routerPort;
+  final RouterProfile _profile;
   final String remoteHost;
   final int remotePort;
+  final Future<void> Function() verifyTarget;
   final void Function()? onClosed;
   StreamSubscription<Socket>? _sub;
   final Set<Socket> _sockets = {};
@@ -453,15 +472,37 @@ class SshLocalTunnel {
   int get localPort => _server.port;
   bool get isClosed => _closed;
 
+  bool matchesProfile(RouterProfile other) =>
+      !_closed &&
+      RuntimeSshLease.scope(_profile, '', '') ==
+          RuntimeSshLease.scope(
+            _profile.sshHostKeySha256.isEmpty
+                ? other.copyWith(sshHostKeySha256: '')
+                : other,
+            '',
+            '',
+          );
+
   Future<void> _handleSocket(Socket local) async {
     if (_closed) {
       local.destroy();
       return;
     }
     _sockets.add(local);
+    local.done.ignore();
     SSHForwardChannel? channel;
+    var abandoned = false;
     try {
-      channel = await _client.forwardLocal(remoteHost, remotePort);
+      final opening = _client.forwardLocal(remoteHost, remotePort);
+      opening.then((lateChannel) {
+        if (abandoned || _closed) lateChannel.sink.close().ignore();
+      }, onError: (Object _) {}).ignore();
+      channel = await opening.timeout(const Duration(seconds: 6));
+      channel.sink.done.ignore();
+      // No HTTP or WebSocket bytes cross the SSH channel until the target
+      // has been checked again with the forwarding channel already open.
+      await verifyTarget().timeout(const Duration(seconds: 7));
+      if (_closed) return;
       final done = Completer<void>();
       void finish() {
         if (!done.isCompleted) done.complete();
@@ -495,12 +536,11 @@ class SshLocalTunnel {
     } catch (_) {
       // Ignore individual forwarded socket disconnects.
     } finally {
+      abandoned = true;
       _sockets.remove(local);
+      local.destroy();
       try {
         await channel?.sink.close();
-      } catch (_) {}
-      try {
-        local.destroy();
       } catch (_) {}
     }
   }
@@ -519,7 +559,7 @@ class SshLocalTunnel {
       await _server.close();
     } catch (_) {}
     try {
-      _client.close();
+      await _client.close();
     } catch (_) {}
     onClosed?.call();
   });

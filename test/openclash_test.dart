@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,7 +15,9 @@ import 'package:maofan_router/data/router_store.dart';
 import 'package:maofan_router/data/ubus_client.dart';
 import 'package:maofan_router/data/ubus_openclash_ext.dart';
 import 'package:maofan_router/ui/localizations.dart';
+import 'package:maofan_router/views/apps_view.dart' show AppsView;
 import 'package:maofan_router/views/openclash/openclash_icon_library.dart';
+import 'package:maofan_router/views/openclash/openclash_proxies_tab.dart';
 import 'package:maofan_router/views/openclash/openclash_workspace.dart';
 import 'package:prism_ui/prism_ui.dart' as ui;
 
@@ -25,6 +29,7 @@ class _MockMihomoServer {
   bool allowLan = true;
   bool ipv6 = false;
   bool sniffing = true;
+  final delayReads = <String>[];
   String selectedProxy = 'HK-01';
   bool groupFixed = true;
   bool fakeIpFlushed = false;
@@ -312,6 +317,7 @@ class _MockMihomoServer {
         await writeJson({'message': 'proxy not found'}, status: 404);
         return;
       }
+      delayReads.add(decodedName);
       if (decodedName == '🇭🇰 香港 / IEPL 01') {
         await writeJson({'delay': 29});
         return;
@@ -656,6 +662,11 @@ class _FakeOpenClashUbusClient extends UbusClient {
           params[2] == 'mywrt' &&
           params[3] == 'openclash') {
         final portHex = cnPort.toRadixString(16).padLeft(4, '0').toUpperCase();
+        final peerKeys =
+            RegExp(r"peer_keys='([^']*)'")
+                .firstMatch(params[1])?[1]
+                ?.split(' ') ??
+            [];
         return {
           'code': 0,
           'stdout': [
@@ -666,6 +677,9 @@ class _FakeOpenClashUbusClient extends UbusClient {
               'listen 127.0.0.1:$cnPort',
               'fd 10001',
               'tcp 0100007F:$portHex 10001',
+              for (final peer in peerKeys)
+                if (peer.startsWith('0100007F:$portHex/0100007F:'))
+                  'peer $peer',
             ],
             'local 127.0.0.1',
             'done',
@@ -695,9 +709,105 @@ void main() {
   setUpAll(() => HttpOverrides.global = null);
   tearDownAll(() => HttpOverrides.global = prevHttpOverrides);
 
+  testWidgets(
+    'installed plugin names paint before init rows and slow status checks',
+    (tester) async {
+      final initRows = Completer<void>();
+      final openClashProof = Completer<void>();
+      final client = UbusClient(
+        postOverride: (_, body) async {
+          final request = jsonDecode(body) as Map;
+          final params = request['params'] as List;
+          final args = params[3] as Map;
+          Map<String, dynamic> data = {};
+          switch ((params[1], params[2])) {
+            case ('session', 'login'):
+              data = {'ubus_rpc_session': 'fixture'};
+            case ('rc', 'list'):
+              if (args['name'] != 'openclash') await initRows.future;
+              data = {
+                'openclash': {'enabled': true, 'running': false},
+                'homeproxy': {'enabled': true, 'running': false},
+              };
+            case ('file', 'list'):
+              if (args['path'] == '/usr/share/luci/menu.d') {
+                data = {
+                  'entries': [
+                    {'name': 'luci-app-openclash.json'},
+                    {'name': 'luci-app-homeproxy.json'},
+                    {'name': 'luci-app-quickfixture.json'},
+                  ],
+                };
+              }
+            case ('file', 'exec'):
+              final values = args['params'];
+              if (values is List &&
+                  values.length == 4 &&
+                  values.last == 'openclash') {
+                await openClashProof.future;
+              }
+              data = {'code': 0, 'stdout': 'done'};
+          }
+          return jsonEncode({
+            'id': request['id'],
+            'result': [0, data],
+          });
+        },
+      );
+      await client.login(
+        baseUrl: 'http://127.0.0.1',
+        username: 'root',
+        password: 'fixture',
+      );
+      final store = RouterStore(client: client, prefs: PrefsStore.inMemory())
+        ..loggedIn = true;
+      addTearDown(store.dispose);
+      final refresh = store.refreshApps();
+      try {
+        await tester.pumpWidget(
+          ui.PrismApp(
+            theme: ui.ThemeData(
+              colorScheme: ui.ColorScheme.fromSeed(
+                seedColor: const Color(0xff2763cc),
+              ),
+            ),
+            home: AppsView(store: store),
+          ),
+        );
+        await tester.pump();
+        expect(find.text('OpenClash'), findsOneWidget);
+        expect(
+          store.installedApps.any((app) => app.id == 'quickfixture'),
+          isTrue,
+        );
+        expect(store.openClash.installed, isFalse);
+        expect(store.appInstallHints, contains('homeproxy'));
+        expect(store.loadingApps, isTrue);
+
+        openClashProof.complete();
+        await tester.pump();
+        expect(initRows.isCompleted, isFalse);
+        expect(store.openClash.installed, isTrue);
+        expect(OpenClashController.canShowManagementShell(store), isTrue);
+        initRows.complete();
+        await tester.pump();
+        await tester.pump();
+        expect(store.homeProxy.installed, isTrue);
+        expect(store.openClash.installed, isTrue);
+      } finally {
+        if (!initRows.isCompleted) initRows.complete();
+        if (!openClashProof.isCompleted) openClashProof.complete();
+        await refresh;
+      }
+      expect(store.openClash.installed && store.openClash.statusKnown, isTrue);
+      expect(store.appInstallHints, isEmpty);
+      expect(store.loadingApps, isFalse);
+    },
+  );
+
   group('OpenClash & Mihomo End-to-End Integration', () {
     testWidgets(
-      'first frame has a read-only overview skeleton even with pending router RPC',
+      'pending verification never paints a duplicate overview or stale controls',
       (tester) async {
         final fake = _FakeOpenClashUbusClient(cnPort: 9090);
         final store = RouterStore(client: fake, prefs: PrefsStore.inMemory())
@@ -728,8 +838,13 @@ void main() {
           ),
         );
         await tester.pump();
-        expect(find.text('正在验证服务归属'), findsOneWidget);
-        expect(find.text('上行'), findsOneWidget);
+        expect(find.text('正在验证服务归属'), findsNothing);
+        await tester.pump(const Duration(milliseconds: 600));
+        expect(find.text('正在验证服务归属'), findsNothing);
+        expect(find.text('OpenClash'), findsOneWidget);
+        expect(find.text('上行'), findsNothing);
+        expect(find.byType(ui.NavigationDock), findsNothing);
+        expect(find.byType(ui.ActivityIndicator), findsOneWidget);
         expect(find.text('main.yaml'), findsNothing);
         expect(find.text('OpenClash 常用管理'), findsNothing);
         expect(find.text('面板已连接'), findsNothing);
@@ -740,6 +855,31 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+
+    test('proxy tab fills missing selected delays once and keeps known history', () async {
+      final server = _MockMihomoServer();
+      await server.start();
+      addTearDown(server.close);
+      final fake = _FakeOpenClashUbusClient(cnPort: server.server.port);
+      final store = RouterStore(client: fake, prefs: PrefsStore.inMemory())
+        ..host = 'http://127.0.0.1'
+        ..loggedIn = true
+        ..initialized = true;
+      addTearDown(store.dispose);
+      final ctrl = OpenClashController(store: store);
+      addTearDown(ctrl.dispose);
+      await ctrl.init();
+      expect(server.delayReads, isEmpty);
+      ctrl.setActiveTab(1);
+      for (var i = 0; i < 100 && ctrl.testingNodes.value.isNotEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      expect(ctrl.delayNotifierFor('HK-01').value, 42);
+      expect(ctrl.delayNotifierFor('🇭🇰 香港 / IEPL 01').value, 29);
+      ctrl.setActiveTab(0);
+      ctrl.setActiveTab(1);
+      expect(server.delayReads, ['🇭🇰 香港 / IEPL 01']);
+    });
 
     test('verified overview receives real WS samples while the inactive rules/providers stay blocked', () async {
       final server = _MockMihomoServer()..holdHeavyData = Completer<void>();
@@ -1022,10 +1162,10 @@ void main() {
           expect(tester.takeException(), isNull);
 
           // Open OpenClash & Panel Settings full secondary page & back
-          await tester.tap(find.byTooltip('OpenClash 设置'));
+          await tester.tap(find.byTooltip('面板设置'));
           await settleFrames();
-          expect(find.text('OpenClash 设置'), findsOneWidget);
-          expect(find.text('控制面板连接 (Mihomo API)'), findsOneWidget);
+          expect(find.text('面板设置'), findsOneWidget);
+          expect(find.text('应用面板设置'), findsOneWidget);
           await tester.tap(find.byTooltip('返回').last);
           await settleFrames();
           expect(tester.takeException(), isNull);
@@ -1072,6 +1212,25 @@ void main() {
           await settleFrames(10);
           expect(find.text('HK-01'), findsAtLeastNWidgets(1));
           expect(find.text('JP-Hysteria2'), findsOneWidget);
+
+          final proxies = tester.widget<OpenClashProxiesTab>(find.byType(OpenClashProxiesTab));
+          await proxies.ctrl.setProxyViewStyle(ProxyViewStyle.pairs);
+          await settleFrames();
+          expect(store.prefs.getString('oc_proxy_style'), 'pairs');
+          expect(find.text('手动 · 5'), findsOneWidget);
+          expect(find.text('自动 · 2'), findsOneWidget);
+          expect(find.text('42 ms'), findsWidgets);
+          expect(find.byType(ProxyGroupIconAvatar), findsWidgets);
+          expect(find.text('JP-Hysteria2'), findsNothing);
+          await tester.tap(find.text('PROXY').first);
+          await settleFrames();
+          expect(find.text('JP-Hysteria2'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+          await tester.tap(find.text('PROXY').first);
+          await settleFrames();
+          expect(find.text('JP-Hysteria2'), findsNothing);
+          await proxies.ctrl.setProxyViewStyle(ProxyViewStyle.expanded);
+          await settleFrames();
 
           // Open FlClash bouncy search bar & close
           await tester.tap(find.byTooltip('搜索节点'));
@@ -1633,6 +1792,46 @@ void main() {
       expect(ctrl2.iconReflectRules.length, 1);
       expect(ctrl2.preferIconLibraryOverConfig, isTrue);
       expect(ctrl2.iconCdnAcceleration, isFalse);
+    });
+
+    testWidgets('Remote proxy artwork is available from the local cache offline', (tester) async {
+      const channel = MethodChannel('maofan_router/prefs');
+      const url = 'https://raw.githubusercontent.com/example/icons/main/test.png';
+      final messenger = tester.binding.defaultBinaryMessenger;
+      await tester.runAsync(() async {
+        final folder = await Directory.systemTemp.createTemp('mywrt-icons-');
+        addTearDown(() async {
+          for (var attempt = 0; ; attempt++) {
+            try {
+              await folder.delete(recursive: true);
+              break;
+            } on PathAccessException {
+              if (attempt >= 4) rethrow;
+              await Future<void>.delayed(const Duration(milliseconds: 50));
+            }
+          }
+        });
+        final key = sha256.convert(utf8.encode(url));
+        await File('assets/images/openclash_logo.png').copy('${folder.path}/$key');
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          expect(call.method, 'iconDirectory');
+          return folder.path;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        await tester.pumpWidget(const MediaQuery(
+          data: MediaQueryData(),
+          child: Directionality(textDirection: TextDirection.ltr,
+            child: ProxyGroupIconAvatar(url: 'https://testingcf.jsdelivr.net/gh/example/icons@main/test.png')),
+        ));
+        final decoded = find.byWidgetPredicate((widget) => widget is RawImage && widget.image != null);
+        for (var i = 0; i < 100 && decoded.evaluate().isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump();
+        }
+        expect(decoded, findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
     });
 
     testWidgets(

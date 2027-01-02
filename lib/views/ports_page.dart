@@ -13,105 +13,9 @@ import '../data/router_store.dart';
 import '../ui/app_icons.dart';
 import '../ui/dashboard_chrome.dart';
 import 'network_view.dart';
+import 'settings_view.dart';
 import 'openwrt_config_pages.dart';
 import 'package:maofan_router/ui/language.dart';
-
-/// Compact port tile shared by the Home "网口与加速" card and hardware overview sheet.
-class PortStatusTile extends StatelessWidget {
-  const PortStatusTile({
-    super.key,
-    required this.port,
-    this.radius = 15,
-    this.compact = false,
-    this.onPressed,
-  });
-
-  final PortInfo port;
-  final bool compact;
-  final double radius;
-  final VoidCallback? onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = context.colorScheme;
-    final up = port.up;
-    final fg = up
-        ? (port.isWan ? cs.onPrimaryContainer : cs.onSuccessContainer)
-        : cs.onSurface;
-    final subFg = up
-        ? (port.isWan ? cs.onPrimaryContainer : cs.onSuccessContainer)
-              .withValues(alpha: 0.84)
-        : cs.onSurfaceVariant;
-    final fill = up
-        ? (port.isWan ? cs.primaryContainer : cs.successContainer)
-        : ui.SurfaceLevel.block.colorOf(cs);
-    final dotColor = up
-        ? (port.isWan ? cs.primary : cs.success)
-        : cs.outlineVariant;
-
-    final label = Text(
-      port.label,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
-      style: ui.AppTextStyle.footnote
-          .of(context, emphasized: true)
-          .copyWith(color: fg),
-    );
-    return DashboardBlock(
-      radius: radius,
-      padding: EdgeInsets.symmetric(
-        horizontal: compact ? 7 : 10,
-        vertical: compact ? 6 : 9,
-      ),
-      fill: fill,
-      onPressed: onPressed,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: compact ? 2 : 4,
-        children: [
-          Row(
-            spacing: 4,
-            children: [
-              if (compact)
-                Expanded(child: label)
-              else
-                Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: ui.GlyphIcon(
-                      port.isUsb ? AppIcons.usb : AppIcons.ethernet,
-                      size: 15,
-                      color: up ? fg : cs.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-              Container(
-                width: 6.5,
-                height: 6.5,
-                decoration: BoxDecoration(
-                  color: dotColor,
-                  shape: BoxShape.circle,
-                ),
-              ),
-            ],
-          ),
-          if (!compact) label,
-          Text(
-            up
-                ? FormatUtils.formatPortSpeed(port)
-                : (port.isUsb ? tr("空闲") : tr("未插线")),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: ui.AppTextStyle.caption2
-                .of(context)
-                .toTabular
-                .copyWith(color: subFg),
-          ),
-        ],
-      ),
-    );
-  }
-}
 
 /// Opens the router hardware specification sheet (CPU, memory, thermals,
 /// reboot, and a shortcut into the full [PortsPage]).
@@ -121,7 +25,6 @@ Future<void> showHardwareInfoSheet(BuildContext context, RouterStore store) asyn
   var openPortsAfterSheet = false;
   await ui.showSheet<void>(
     context: context,
-    nativePresentation: true,
     builder: (sheetCtx) => ListenableBuilder(
       listenable: store.snapshotRevision,
       builder: (context, _) {
@@ -257,6 +160,34 @@ Future<void> showHardwareInfoSheet(BuildContext context, RouterStore store) asyn
                 ),
               ],
             ),
+            if (!store.maofanMissing) ...[
+              const SizedBox(height: 16),
+              DashboardCard(
+                onPressed: () => Navigator.of(context).push(
+                  ui.CardPageRoute<void>(
+                    builder: (_) =>
+                        MaofanSettingsPage(store: store, updatesOnly: true),
+                  ),
+                ),
+                child: CardSectionTitle(
+                  title: tr("MaoFan 在线更新"),
+                  glyph: AppIcons.download,
+                  subtitle: store.maofanInstalledVersion.isNotEmpty
+                      ? tr("当前 v{0}", [store.maofanInstalledVersion])
+                      : snap.update.version.isNotEmpty
+                      ? tr("当前 v{0}", [snap.update.version])
+                      : tr("检查更新"),
+                  trailing: store.hasMaofanUpdate
+                      ? StatusPill(
+                          label: tr("新版本 v{0}", [
+                            store.maofanLatestRelease!.version,
+                          ]),
+                          tone: StatusTone.success,
+                        )
+                      : const ui.GlyphIcon(ui.Glyphs.chevronForward, size: 16),
+                ),
+              ),
+            ],
           ],
         );
       },
@@ -265,6 +196,35 @@ Future<void> showHardwareInfoSheet(BuildContext context, RouterStore store) asyn
   if (openPortsAfterSheet && rootNav.mounted) {
     rootNav.push(ui.CardPageRoute<void>(builder: (_) => PortsPage(store: store)));
   }
+}
+
+/// Resolves physical Ethernet ports from `snapshot.ports`, or synthesizes a
+/// best-effort list from `network.device status` when MaoFan is unavailable.
+List<PortInfo> resolveEthernetPorts(
+  SnapshotResponse? snap,
+  Map<String, NetworkDeviceStatus> devs,
+) {
+  if (snap != null && snap.ports.isNotEmpty) return snap.ports;
+  final out = <PortInfo>[];
+  final names = devs.keys.where(
+    (n) => RegExp(r'^(wan|lan|eth|sfp)\d*$').hasMatch(n),
+  ).toList()..sort();
+  for (final name in names) {
+    final d = devs[name]!;
+    final isWan = name.startsWith('wan');
+    out.add(
+      PortInfo(
+        name: name,
+        label: name.toUpperCase(),
+        role: isWan ? 'wan' : 'lan',
+        media: name.startsWith('sfp') ? 'sfp' : 'rj45',
+        up: d.up && d.carrier,
+        speed: d.speedMbps,
+        duplex: d.duplex,
+      ),
+    );
+  }
+  return out;
 }
 
 enum _PortFilter { all, up, down }
@@ -404,35 +364,6 @@ class _PortsPageState extends State<PortsPage> with WidgetsBindingObserver {
     });
   }
 
-  /// Resolves physical Ethernet ports from `snapshot.ports`, or synthesizes a
-  /// best-effort list from `network.device status` when MaoFan is unavailable.
-  List<PortInfo> _resolveEthernetPorts(
-    SnapshotResponse? snap,
-    Map<String, NetworkDeviceStatus> devs,
-  ) {
-    if (snap != null && snap.ports.isNotEmpty) return snap.ports;
-    final out = <PortInfo>[];
-    final names = devs.keys.where(
-      (n) => RegExp(r'^(wan|lan|eth|sfp)\d*$').hasMatch(n),
-    ).toList()..sort();
-    for (final name in names) {
-      final d = devs[name]!;
-      final isWan = name.startsWith('wan');
-      out.add(
-        PortInfo(
-          name: name,
-          label: name.toUpperCase(),
-          role: isWan ? 'wan' : 'lan',
-          media: name.startsWith('sfp') ? 'sfp' : 'rj45',
-          up: d.up && d.carrier,
-          speed: d.speedMbps,
-          duplex: d.duplex,
-        ),
-      );
-    }
-    return out;
-  }
-
   String _resolveBindingLabel(
     PortInfo port,
     List<NetworkInterfaceDetail> ifaces,
@@ -526,7 +457,7 @@ class _PortsPageState extends State<PortsPage> with WidgetsBindingObserver {
           final snap = store.snapshot;
           final devs = store.deviceStatuses;
           final ifaces = store.interfaces;
-          final ethPorts = _resolveEthernetPorts(snap, devs);
+          final ethPorts = resolveEthernetPorts(snap, devs);
           final usbPorts = snap?.usbPorts ?? const <PortInfo>[];
           final allPorts = [...ethPorts, ...usbPorts];
           final topPad = MediaQuery.paddingOf(context).top;
@@ -780,47 +711,12 @@ class _PortChassisCard extends StatelessWidget {
             ],
           ),
           if (ports.isNotEmpty)
-            DashboardBlock(
-              radius: 18,
-              fill: ui.SurfaceLevel.inset.colorOf(cs),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final fitInline = ports.length <= 6 && constraints.maxWidth >= 290;
-                  if (fitInline) {
-                    return Row(
-                      spacing: 6,
-                      children: [
-                        for (final p in ports)
-                          Expanded(
-                            child: _ChassisPortSlot(
-                              port: p,
-                              selected: selectedKey == keyFor(p),
-                              onTap: () => onSelect(p),
-                            ),
-                          ),
-                      ],
-                    );
-                  }
-                  return SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      spacing: 8,
-                      children: [
-                        for (final p in ports)
-                          SizedBox(
-                            width: 60,
-                            child: _ChassisPortSlot(
-                              port: p,
-                              selected: selectedKey == keyFor(p),
-                              onTap: () => onSelect(p),
-                            ),
-                          ),
-                      ],
-                    ),
-                  );
-                },
-              ),
+            PortPanel(
+              ports: ports,
+              selected: ports
+                  .where((p) => keyFor(p) == selectedKey)
+                  .firstOrNull,
+              onSelect: onSelect,
             ),
           Row(
             spacing: 8,
@@ -855,6 +751,61 @@ class _PortChassisCard extends StatelessWidget {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+class PortPanel extends StatelessWidget {
+  const PortPanel({
+    super.key,
+    required this.ports,
+    this.selected,
+    required this.onSelect,
+  });
+  final List<PortInfo> ports;
+  final PortInfo? selected;
+  final ValueChanged<PortInfo> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    if (ports.isEmpty) return const SizedBox.shrink();
+    final cs = context.colorScheme;
+    return DashboardBlock(
+      radius: 18,
+      fill: ui.SurfaceLevel.inset.colorOf(cs),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          const gap = 4.0;
+          const minWidth = 38.0;
+          final capacity = ((constraints.maxWidth + gap) / (minWidth + gap))
+              .floor()
+              .clamp(1, 6);
+          // Balance extra ports across rows so a seventh port never sits alone.
+          final rows = (ports.length / capacity).ceil();
+          final columns = (ports.length / rows).ceil();
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 6,
+            children: [
+              for (var start = 0; start < ports.length; start += columns)
+                Row(
+                  spacing: gap,
+                  children: [
+                    for (final port in ports.skip(start).take(columns))
+                      Expanded(
+                        child: _ChassisPortSlot(
+                          port: port,
+                          selected: selected == port,
+                          onTap: () => onSelect(port),
+                        ),
+                      ),
+                  ],
+                ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -938,7 +889,7 @@ class _ChassisPortSlot extends StatelessWidget {
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         curve: Curves.easeOutCubic,
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
         decoration: ShapeDecoration(
           color: bg,
           shape: RoundedSuperellipseBorder(
@@ -956,29 +907,33 @@ class _ChassisPortSlot extends StatelessWidget {
               accent: accent,
               size: 28,
             ),
-            Text(
-              port.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ui.AppTextStyle.caption2
-                  .of(context, emphasized: true)
-                  .copyWith(
-                    color: port.up || selected
-                        ? cs.onSurface
-                        : cs.onSurfaceVariant,
-                  ),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                port.label,
+                maxLines: 1,
+                style: ui.AppTextStyle.caption2
+                    .of(context, emphasized: true)
+                    .copyWith(
+                      color: port.up || selected
+                          ? cs.onSurface
+                          : cs.onSurfaceVariant,
+                    ),
+              ),
             ),
-            Text(
-              speedText,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ui.AppTextStyle.caption2
-                  .of(context)
-                  .toTabular
-                  .copyWith(
-                    fontSize: 10,
-                    color: port.up ? accent : cs.onSurfaceVariant.withValues(alpha: 0.65),
-                  ),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                speedText,
+                maxLines: 1,
+                style: ui.AppTextStyle.caption2
+                    .of(context)
+                    .toTabular
+                    .copyWith(
+                      fontSize: 10,
+                      color: port.up ? accent : cs.onSurfaceVariant.withValues(alpha: 0.65),
+                    ),
+              ),
             ),
           ],
         ),

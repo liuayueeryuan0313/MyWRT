@@ -109,6 +109,8 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "updateDirectory" -> result.success(File(cacheDir, "updates").path)
+                    "iconDirectory" -> result.success(File(filesDir, "proxy-icons").path)
                     "getAll" -> {
                         val map = HashMap<String, Any?>()
                         for ((k, v) in prefs.all) {
@@ -195,6 +197,7 @@ class MainActivity : FlutterActivity() {
                             "packageName" to packageName
                         )
                     )
+                    "installApk" -> installApk(call.argument<String>("path"), result)
                     "pickFile" -> {
                         if (pendingPickResult != null) {
                             result.error("BUSY", "File picker already active", null)
@@ -270,6 +273,43 @@ class MainActivity : FlutterActivity() {
     }
 
     private val diagnosticPermission = 4103
+    @Suppress("DEPRECATION")
+    private fun installApk(path: String?, result: MethodChannel.Result) {
+        Thread {
+            try {
+                val file = File(requireNotNull(path)).canonicalFile
+                require(file.parentFile == File(cacheDir, "updates").canonicalFile &&
+                    file.name.matches(Regex("""MyWRT-[0-9a-f]{64}\.apk""")) && file.isFile)
+                val candidate = requireNotNull(packageManager.getPackageArchiveInfo(
+                    file.path, PackageManager.GET_SIGNATURES))
+                val installed = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+                require(candidate.packageName == packageName && candidate.versionCode > installed.versionCode)
+                require(!candidate.signatures.isNullOrEmpty() &&
+                    candidate.signatures.contentEquals(installed.signatures))
+                val uri = androidx.core.content.FileProvider.getUriForFile(this,
+                    "$packageName.updates", file)
+                runOnUiThread {
+                    try {
+                        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+                            startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")))
+                            result.success(false)
+                        } else {
+                            startActivity(Intent(Intent.ACTION_VIEW)
+                                .setDataAndType(uri, "application/vnd.android.package-archive")
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                            result.success(true)
+                        }
+                    } catch (e: Exception) {
+                        result.error("INSTALL", "Cannot open installer", null)
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { result.error("APK", "Invalid package or signature", null) }
+            }
+        }.start()
+    }
+
     private var pendingDiagnostic: Pair<File, MethodChannel.Result>? = null
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {

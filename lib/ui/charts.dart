@@ -127,7 +127,7 @@ class _GridGuidePainter extends CustomPainter {
 }
 
 /// Superellipse-capped paired bar chart for MaoFan's 24h & 7-day traffic views.
-class DualBarChart extends StatelessWidget {
+class DualBarChart extends StatefulWidget {
   const DualBarChart({
     super.key,
     required this.buckets,
@@ -142,7 +142,36 @@ class DualBarChart extends StatelessWidget {
   final double height;
 
   @override
+  State<DualBarChart> createState() => _DualBarChartState();
+}
+
+class _DualBarChartState extends State<DualBarChart> {
+  int? _selected;
+
+  void _point(double x, double width) {
+    if (width <= 0 || widget.buckets.isEmpty) return;
+    final count = widget.buckets.length;
+    final gap = count > 12 ? 3.0 : 8.0;
+    final index = ((x + gap / 2) * count / (width + gap)).floor().clamp(
+      0,
+      count - 1,
+    );
+    if (_selected != index) setState(() => _selected = index);
+  }
+
+  void _release() {
+    if (_selected != null) setState(() => _selected = null);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final buckets = widget.buckets;
+    final labels = widget.labels;
+    final height = widget.height;
+    final selected = _selected != null && _selected! < buckets.length
+        ? _selected
+        : null;
+    final highlightIndex = selected ?? widget.highlightIndex;
     final cs = context.colorScheme;
     if (buckets.isEmpty) {
       return SizedBox(
@@ -163,7 +192,7 @@ class DualBarChart extends StatelessWidget {
     }
     final step = buckets.length > 12 ? 4 : 1;
 
-    return RepaintBoundary(
+    final chart = RepaintBoundary(
       child: SizedBox(
         height: height,
         child: Column(
@@ -216,6 +245,60 @@ class DualBarChart extends StatelessWidget {
           ],
         ),
       ),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (e) => _point(e.localPosition.dx, width),
+          onTapUp: (_) => _release(),
+          onTapCancel: _release,
+          onHorizontalDragStart: (e) => _point(e.localPosition.dx, width),
+          onHorizontalDragUpdate: (e) => _point(e.localPosition.dx, width),
+          onHorizontalDragEnd: (_) => _release(),
+          onHorizontalDragCancel: _release,
+          child: Stack(
+            children: [
+              chart,
+              if (selected != null)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: Align(
+                      alignment: Alignment(
+                        2 * (selected + 0.5) / buckets.length - 1,
+                        -1,
+                      ),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: cs.inverseSurface,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 6,
+                          ),
+                          child: Text(
+                            [
+                              if (selected < labels.length) labels[selected],
+                              '↓ ${FormatUtils.formatBytes(buckets[selected].rx)}',
+                              '↑ ${FormatUtils.formatBytes(buckets[selected].tx)}',
+                            ].join('  '),
+                            style: ui.AppTextStyle.caption1
+                                .of(context)
+                                .toTabular
+                                .copyWith(color: cs.onInverseSurface),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

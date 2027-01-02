@@ -245,6 +245,7 @@ final class RouterControlView: UIView, UITabBarDelegate, UITextFieldDelegate {
   private func configureTabs(_ bar: UITabBar, _ p: ControlProps) {
     let ink = p.color("ink")
     if bar.unselectedItemTintColor != ink { bar.unselectedItemTintColor = ink }
+    let compact = p.flag("compact")
     let titles = p["labels"] as? [String] ?? []
     let icons = p["icons"] as? [Any] ?? []
     if bar.items?.count != titles.count {
@@ -252,7 +253,9 @@ final class RouterControlView: UIView, UITabBarDelegate, UITextFieldDelegate {
       tabIcons = Array(repeating: nil, count: titles.count)
     }
     for (index, item) in (bar.items ?? []).enumerated() {
-      if item.title != titles[index] { item.title = titles[index] }
+      let title = compact ? nil : titles[index]
+      if item.title != title { item.title = title }
+      if item.accessibilityLabel != titles[index] { item.accessibilityLabel = titles[index] }
       let icon = index < icons.count ? icons[index] as? FlutterStandardTypedData : nil
       if tabIcons[index] != icon?.data {
         tabIcons[index] = icon?.data

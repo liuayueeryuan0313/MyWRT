@@ -103,6 +103,10 @@ void main() {
         expect(find.text('规则'), findsOneWidget);
         expect(find.byTooltip('OpenClash 设置'), findsNothing);
         expect(find.text(plugin.title), findsWidgets);
+        await tester.tap(find.byTooltip('面板设置'));
+        await tester.pumpAndSettle();
+        expect(find.text('应用面板设置'), findsOneWidget);
+        expect(find.text('OpenClash 插件配置 (/etc/config/openclash)'), findsNothing);
         expect(tester.takeException(), isNull);
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
@@ -125,9 +129,21 @@ void main() {
       addTearDown(nc.dispose);
       addTearDown(mc.dispose);
       await nc.init();
+      final icons = await nc.importIconJson(
+        '{"name":"Test","icons":[{"name":"HK","url":"https://example.org/hk.png"}]}',
+      );
+      expect(icons.ok, isTrue);
       await mc.init();
+      expect(mc.iconLibraries.single.icons.single.name, 'HK');
       expect(nc.mihomoConnected, isTrue);
       expect(mc.mihomoConnected, isTrue);
+      const custom = OpenClashEndpointOverride(
+        customHost: 'http://momo.example:9092',
+        customSecret: 'momo-test-only',
+      );
+      expect((await mc.testEndpoint(custom)).ok, isTrue);
+      expect(mc.resolveTargetEndpoint(custom).port, 9092);
+      expect(nc.endpointOverride.customSecret, isEmpty);
       expect(mc.outboundModes, contains('global'));
       mc.version = const MihomoVersion(version: 'sing-box 1.12.25');
       expect(mc.pluginVersionLabel, 'sing-box 1.12.25');

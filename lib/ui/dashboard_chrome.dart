@@ -1302,7 +1302,6 @@ class DockScrollCollapseController extends ValueNotifier<bool> {
   }
 
   bool handleScrollNotification(ScrollNotification notification) {
-    if (IOSControl.enabled) return false;
     final metrics = notification.metrics;
     if (metrics.axisDirection != AxisDirection.down) return false;
     if (notification is ScrollStartNotification) _accumulatedDelta = 0;

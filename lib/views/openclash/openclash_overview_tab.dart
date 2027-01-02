@@ -174,33 +174,12 @@ class _OpenClashOverviewTabState extends State<OpenClashOverviewTab> {
             if (ctrl.serviceRunning &&
                 !ctrl.mihomoConnected &&
                 !ctrl.connectingMihomo) ...[
-              if (ctrl.isPlugin)
-                DashboardCard(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 10,
-                    children: [
-                      Text(
-                        tr('面板未连接'),
-                        style: ui.AppTextStyle.headline.of(context),
-                      ),
-                      Text(ctrl.mihomoError ?? tr('未确认控制器归属或未启用 API')),
-                      ui.TonalButton(
-                        label: tr("重连"),
-                        size: ui.TonalButtonSize.section,
-                        onPressed: () =>
-                            unawaited(ctrl.refreshAll(showIndicator: true)),
-                      ),
-                    ],
-                  ),
-                )
-              else
-                _buildConnectErrorBanner(context, ctrl),
+              _buildConnectErrorBanner(context, ctrl),
               const SizedBox(height: 12),
             ],
 
             // Nikki mode changes are live API calls only.
-            if (!ctrl.isPlugin || ctrl.mihomoConnected)
+            if (ctrl.hasLiveConfigs || (!ctrl.isPlugin && !ctrl.mihomoConnected))
               DashboardCard(
                 radius: 24,
                 padding: const EdgeInsets.all(14),

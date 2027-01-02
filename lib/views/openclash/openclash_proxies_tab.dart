@@ -86,6 +86,7 @@ class OpenClashProxiesTab extends StatefulWidget {
 
 class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
   final Set<String> _expandedGroups = {};
+  String? _openPair;
   final GlobalKey _selectedNodeKey = GlobalKey();
   late TabVisibilityListenable _viewListenable;
 
@@ -168,6 +169,25 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
       (g) => g.name == ctrl.selectedGroupName,
       orElse: () => groups.first,
     );
+    if (ctrl.proxyViewStyle == ProxyViewStyle.pairs) {
+      setState(() => _openPair = active.name);
+      if (widget.scrollController.hasClients) {
+        final offset = (groups.indexOf(active) ~/ 2) * 122.0;
+        widget.scrollController
+            .animateTo(
+              offset.clamp(0, widget.scrollController.position.maxScrollExtent),
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+            )
+            .then((_) {
+              final node = _selectedNodeKey.currentContext;
+              if (node != null && node.mounted) {
+                Scrollable.ensureVisible(node, alignment: 0.35);
+              }
+            });
+      }
+      return;
+    }
     if (ctrl.proxyViewStyle == ProxyViewStyle.expanded &&
         !_expandedGroups.contains(active.name)) {
       setState(() => _expandedGroups.add(active.name));
@@ -301,7 +321,7 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
             ? widget.searchController.text
             : '';
 
-        if (ctrl.proxyViewStyle == ProxyViewStyle.expanded) {
+        if (ctrl.proxyViewStyle != ProxyViewStyle.tabs) {
           return _buildExpandedView(context, topPad, groups, query);
         }
         return _buildFlClashTabsView(context, topPad, groups, query);
@@ -604,7 +624,6 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
   ) {
     final ctrl = widget.ctrl;
     final cs = context.colorScheme;
-    final cols = ctrl.proxyColumns;
     final q = query.trim().toLowerCase();
 
     final visibleEntries = <(MihomoProxyNode, List<MihomoProxyNode>)>[];
@@ -619,6 +638,10 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
       visibleEntries.add((g, children));
     }
 
+    if (ctrl.proxyViewStyle == ProxyViewStyle.pairs &&
+        visibleEntries.isNotEmpty) {
+      return _pairView(topPad, visibleEntries, q);
+    }
     final hasExpanded = _expandedGroups.isNotEmpty;
 
     return CustomScrollView(
@@ -721,22 +744,9 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
                 final children = expanded && q.isEmpty
                     ? ctrl.childrenForGroup(g)
                     : matches;
-                final chain = ctrl.resolveGroupChain(g.name);
-                final leafName = chain.length > 1 ? chain.last : g.now;
+                final (shortType, selectionLabel, leafName) = _groupInfo(g);
                 final testing = ctrl.testingGroups.value.contains(g.name);
                 final isPrimaryGroup = g.name == ctrl.selectedGroupName;
-                final shortType = switch (g.type.toLowerCase()) {
-                  'selector' || 'select' => tr("手动"),
-                  'urltest' => tr("自动"),
-                  'fallback' => tr("容灾"),
-                  'loadbalance' => tr("均衡"),
-                  'smart' => tr("智能"),
-                  'relay' => tr("链式"),
-                  _ => g.displayType,
-                };
-                final selectionLabel = chain.length > 1
-                    ? chain.skip(1).join(' → ')
-                    : (g.now.isNotEmpty ? g.now : tr("{0} 节点", [g.all.length]));
                 final groupIconUrl = ctrl.resolveGroupIcon(g);
 
                 return DashboardCard(
@@ -867,66 +877,7 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
                           ),
                         ),
                       ),
-                      AnimatedSize(
-                        duration: const Duration(milliseconds: 200),
-                        curve: Curves.easeOutCubic,
-                        alignment: Alignment.topCenter,
-                        child: expanded && children.isNotEmpty
-                            ? Padding(
-                                padding: const EdgeInsets.only(top: 10),
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    const ui.Divider(height: 1),
-                                    const SizedBox(height: 10),
-                                    LayoutBuilder(
-                                      builder: (context, constraints) {
-                                        const gap = 8.0;
-                                        final itemW =
-                                            (constraints.maxWidth -
-                                                gap * (cols - 1)) /
-                                            cols;
-                                        return Wrap(
-                                          spacing: gap,
-                                          runSpacing: gap,
-                                          children: [
-                                            for (final node in children)
-                                              SizedBox(
-                                                width: itemW,
-                                                height: cols == 1 ? 66 : 82,
-                                                child: _ProxyNodeCard(
-                                                  key:
-                                                      isPrimaryGroup &&
-                                                          g.now == node.name
-                                                      ? _selectedNodeKey
-                                                      : ValueKey(
-                                                          '${g.name}::${node.name}',
-                                                        ),
-                                                  ctrl: ctrl,
-                                                  node: node,
-                                                  selected: g.now == node.name,
-                                                  compact: cols == 3,
-                                                  singleRow: cols == 1,
-                                                  nestedInCard: true,
-                                                  onSelect:
-                                                      ctrl.canSelectProxyGroup(
-                                                        g,
-                                                      )
-                                                      ? () =>
-                                                            _selectNode(g, node)
-                                                      : null,
-                                                ),
-                                              ),
-                                          ],
-                                        );
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              )
-                            : const SizedBox.shrink(),
-                      ),
+                      _nodePanel(g, children, expanded, isPrimaryGroup),
                     ],
                   ),
                 );
@@ -934,6 +885,283 @@ class OpenClashProxiesTabState extends State<OpenClashProxiesTab> {
             ),
           ),
       ],
+    );
+  }
+
+  (String, String, String) _groupInfo(MihomoProxyNode group) {
+    final chain = widget.ctrl.resolveGroupChain(group.name);
+    final type = switch (group.type.toLowerCase()) {
+      'selector' || 'select' => tr("手动"),
+      'urltest' => tr("自动"),
+      'fallback' => tr("容灾"),
+      'loadbalance' => tr("均衡"),
+      'smart' => tr("智能"),
+      'relay' => tr("链式"),
+      _ => group.displayType,
+    };
+    return (
+      type,
+      chain.length > 1
+          ? chain.skip(1).join(' → ')
+          : (group.now.isNotEmpty ? group.now : tr("{0} 节点", [group.all.length])),
+      chain.length > 1 ? chain.last : group.now,
+    );
+  }
+
+  Widget _pairSummary(MihomoProxyNode group) {
+    final ctrl = widget.ctrl;
+    final cs = context.colorScheme;
+    final (type, selection, leaf) = _groupInfo(group);
+    final testing = ctrl.testingGroups.value.contains(group.name);
+    final expanded = _openPair == group.name;
+    return GestureDetector(
+      onLongPress: () => _showGroupActions(context, ctrl, group),
+      child: DashboardCard(
+        padding: const EdgeInsets.fromLTRB(11, 10, 9, 6),
+        radius: 18,
+        fill: expanded ? cs.primaryContainer : null,
+        onPressed: () {
+          ctrl.selectGroupTab(group.name);
+          setState(() => _openPair = expanded ? null : group.name);
+        },
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 4,
+          children: [
+            Row(
+              spacing: 5,
+              children: [
+                if (ctrl.showGroupIcons)
+                  ProxyGroupIconAvatar(
+                    url: ctrl.resolveGroupIcon(group),
+                    fallbackName: group.name,
+                    size: ctrl.proxyGroupIconSize.clamp(16, 26).toDouble(),
+                  ),
+                Expanded(
+                  child: Text(
+                    group.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ui.AppTextStyle.subheadline.of(context, emphasized: true),
+                  ),
+                ),
+                if (ctrl.isGroupPinned(group.name))
+                  ui.GlyphIcon(ui.Glyphs.pin, size: 12, color: cs.primary),
+                AnimatedRotation(
+                  turns: expanded ? 0.25 : 0,
+                  duration: const Duration(milliseconds: 200),
+                  child: const ui.GlyphIcon(AppIcons.chevronRight, size: 14),
+                ),
+              ],
+            ),
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                minHeight: MediaQuery.textScalerOf(context).scale(33),
+              ),
+              child: Text(
+                selection,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: ui.AppTextStyle.caption1.of(context).copyWith(color: cs.primary),
+              ),
+            ),
+            Row(
+              spacing: 3,
+              children: [
+                Expanded(
+                  child: Text(
+                    '$type · ${group.all.length}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: ui.AppTextStyle.caption2.of(context)
+                        .copyWith(color: cs.onSurfaceVariant),
+                  ),
+                ),
+                if (leaf.isNotEmpty)
+                  Flexible(child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: _InlineLeafDelay(ctrl: ctrl, nodeName: leaf),
+                  )),
+                ui.PressRegion(
+                  onTap: testing ? null : () => _testGroup(group.name),
+                  child: SizedBox.square(
+                    dimension: 32,
+                    child: Center(
+                      child: testing
+                          ? const ui.ActivityIndicator(size: 14)
+                          : ui.GlyphIcon(AppIcons.bolt, size: 16, color: cs.primary),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _pairView(
+    double topPad,
+    List<(MihomoProxyNode, List<MihomoProxyNode>)> entries,
+    String query,
+  ) {
+    final ctrl = widget.ctrl;
+    return ListView.separated(
+      controller: widget.scrollController,
+      padding: EdgeInsets.fromLTRB(16, topPad + 6, 16, 114),
+      itemCount: (entries.length + 1) ~/ 2,
+      separatorBuilder: (_, _) => const SizedBox(height: 8),
+      itemBuilder: (context, row) {
+        final pair = entries.skip(row * 2).take(2);
+        final active = pair.where((e) => e.$1.name == _openPair).firstOrNull;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              spacing: 8,
+              children: [
+                for (final (group, _) in pair)
+                  Expanded(child: _pairSummary(group)),
+                if (pair.length == 1) const Spacer(),
+              ],
+            ),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: active == null
+                  ? const SizedBox.shrink()
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: TweenAnimationBuilder<double>(
+                        key: ValueKey(active.$1.name),
+                        duration: const Duration(milliseconds: 210),
+                        tween: Tween(begin: 0.0, end: 1.0),
+                        builder: (_, value, child) => Opacity(
+                          opacity: value,
+                          child: Transform.scale(
+                            scale: 0.96 + value * 0.04,
+                            alignment: active == pair.first
+                                ? Alignment.topLeft
+                                : Alignment.topRight,
+                            child: child,
+                          ),
+                        ),
+                        child: DashboardCard(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      active.$1.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  if (active.$1.fixed.isNotEmpty &&
+                                      ctrl.supportsFixedAutoGroup)
+                                    ui.TonalButton(
+                                      label: tr("解固"),
+                                      size: ui.TonalButtonSize.compact,
+                                      onPressed: () async {
+                                        final res = await ctrl.unfixGroup(active.$1.name);
+                                        if (context.mounted) showActionToast(context, res);
+                                      },
+                                    ),
+                                  RowIconButton(
+                                    tooltip: tr("测速"),
+                                    onPressed:
+                                        ctrl.testingGroups.value.contains(
+                                          active.$1.name,
+                                        )
+                                        ? null
+                                        : () => _testGroup(active.$1.name),
+                                    icon: const ui.GlyphIcon(
+                                      AppIcons.bolt,
+                                      size: 18,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              _nodePanel(
+                                active.$1,
+                                query.isEmpty
+                                    ? ctrl.childrenForGroup(active.$1)
+                                    : active.$2,
+                                true,
+                                true,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _nodePanel(
+    MihomoProxyNode g,
+    List<MihomoProxyNode> children,
+    bool expanded,
+    bool isPrimaryGroup,
+  ) {
+    final ctrl = widget.ctrl;
+    final cols = ctrl.proxyColumns;
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: expanded && children.isNotEmpty
+          ? Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const ui.Divider(height: 1),
+                  const SizedBox(height: 10),
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      const gap = 8.0;
+                      final itemW =
+                          (constraints.maxWidth - gap * (cols - 1)) / cols;
+                      return Wrap(
+                        spacing: gap,
+                        runSpacing: gap,
+                        children: [
+                          for (final node in children)
+                            SizedBox(
+                              width: itemW,
+                              height: cols == 1 ? 66 : 82,
+                              child: _ProxyNodeCard(
+                                key: isPrimaryGroup && g.now == node.name
+                                    ? _selectedNodeKey
+                                    : ValueKey('${g.name}::${node.name}'),
+                                ctrl: ctrl,
+                                node: node,
+                                selected: g.now == node.name,
+                                compact: cols == 3,
+                                singleRow: cols == 1,
+                                nestedInCard: true,
+                                onSelect: ctrl.canSelectProxyGroup(g)
+                                    ? () => _selectNode(g, node)
+                                    : null,
+                              ),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                ],
+              ),
+            )
+          : const SizedBox.shrink(),
     );
   }
 }

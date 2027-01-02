@@ -10,6 +10,7 @@ import '../../data/openclash_models.dart';
 import '../../data/ubus_openclash_ext.dart';
 import '../../ui/app_icons.dart';
 import '../../ui/dashboard_chrome.dart';
+import '../router_manager_sheet.dart' show showTerminalEditor;
 
 import 'package:maofan_router/ui/language.dart';
 
@@ -1694,6 +1695,7 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
   late bool _panelHttps;
   late bool _preferTunnel;
   bool _testingPanel = false;
+  bool _savingPanel = false;
   ({bool ok, String message})? _panelTestRes;
 
   // OpenClash UCI fields
@@ -1786,6 +1788,7 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
   }
 
   Future<void> _testPanel() async {
+    if (_testingPanel || _savingPanel || !_validatePanelPort()) return;
     dismissKeyboardFocus();
     setState(() {
       _testingPanel = true;
@@ -1800,12 +1803,28 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
     }
   }
 
+  bool _validatePanelPort() {
+    final text = _panelPort.text.trim();
+    final port = int.tryParse(text);
+    if (text.isEmpty || (port != null && port >= 1 && port <= 65535)) {
+      return true;
+    }
+    setState(() => _panelTestRes = (ok: false, message: tr('控制器端口或密钥无效')));
+    return false;
+  }
+
   Future<void> _savePanel() async {
+    if (_testingPanel || _savingPanel || !_validatePanelPort()) return;
     dismissKeyboardFocus();
-    final result = await widget.ctrl.saveEndpointOverride(_draftEndpoint());
-    if (mounted) {
-      setState(() => _panelTestRes = result);
-      showActionToast(context, result);
+    setState(() => _savingPanel = true);
+    try {
+      final result = await widget.ctrl.saveEndpointOverride(_draftEndpoint());
+      if (mounted) {
+        setState(() => _panelTestRes = result);
+        showActionToast(context, result);
+      }
+    } finally {
+      if (mounted) setState(() => _savingPanel = false);
     }
   }
 
@@ -1819,12 +1838,7 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
       _preferTunnel = false;
       _panelTestRes = null;
     });
-    final result = await widget.ctrl.saveEndpointOverride(
-      const OpenClashEndpointOverride(),
-    );
-    if (mounted) {
-      showActionToast(context, result);
-    }
+    await _savePanel();
   }
 
   Future<void> _saveUci({required bool restart}) async {
@@ -1867,16 +1881,13 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
   Widget build(BuildContext context) {
     final ctrl = widget.ctrl;
     final cs = context.colorScheme;
-    final autoTarget = ctrl.resolveTargetEndpoint(
-      const OpenClashEndpointOverride(),
-    );
 
     return ui.PrismScaffold(
       backgroundColor: ui.SurfaceLevel.page.colorOf(cs),
       topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
-        title: Text(tr("OpenClash 设置")),
+        title: Text(tr("面板设置")),
         loading: ctrl.busyNotifier,
       ),
       body: ListenableBuilder(
@@ -1885,13 +1896,16 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
           final topPad = MediaQuery.paddingOf(context).top;
           final bottomPad = MediaQuery.paddingOf(context).bottom;
           final cfg = ctrl.configs;
+          final autoTarget = ctrl.resolveTargetEndpoint(const OpenClashEndpointOverride());
+          final ssh = ctrl.store.terminalProfile;
+          final busy = _testingPanel || _savingPanel;
 
           return ListView(
             padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, bottomPad + 28),
             children: [
               // 1. Mihomo Control Panel Connection
               SheetSectionCard(
-                title: tr("控制面板连接 (Mihomo API)"),
+                title: ctrl.panelTitle,
                 padding: const EdgeInsets.all(16),
                 children: [
                   Row(
@@ -1904,7 +1918,7 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
                       ),
                       Expanded(
                         child: Text(
-                          '${autoTarget.host}:${autoTarget.port}',
+                          Uri(host: autoTarget.host, port: autoTarget.port).authority,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: ui.AppTextStyle.caption1
@@ -1950,9 +1964,7 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
                               controller: _panelSecret,
                               obscureText: true,
                               decoration: ui.InputDecoration(
-                                hintText: autoTarget.secret.isEmpty
-                                    ? tr("留空自动读取 UCI")
-                                    : tr("已从路由器自动读取"),
+                                hintText: tr("留空自动读取"),
                               ),
                             ),
                           ],
@@ -1980,6 +1992,20 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
                     value: _preferTunnel,
                     onChanged: (v) => setState(() => _preferTunnel = v),
                   ),
+                  if (_preferTunnel)
+                    ui.TonalButton(
+                      label: tr("SSH 设置"),
+                      size: ui.TonalButtonSize.section,
+                      onPressed: busy ? null : () async {
+                        await showTerminalEditor(context, ctrl.store);
+                        if (mounted) setState(() {});
+                      },
+                    ),
+                  if (_preferTunnel)
+                    Text(
+                      Uri(host: ssh.sshHost, port: ssh.sshPort).authority,
+                      style: ui.AppTextStyle.caption1.of(context),
+                    ),
                   if (_panelTestRes != null) ...[
                     const SizedBox(height: 8),
                     DashboardBlock(
@@ -2007,12 +2033,12 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
                         child: ui.TonalButton(
                           label: _testingPanel ? tr("测试中…") : tr("测试连接"),
                           size: ui.TonalButtonSize.section,
-                          onPressed: _testingPanel ? null : _testPanel,
+                          onPressed: busy ? null : _testPanel,
                         ),
                       ),
                       Expanded(
                         child: ui.FilledButton(
-                          onPressed: _savePanel,
+                          onPressed: busy ? null : _savePanel,
                           child: Text(tr("应用面板设置")),
                         ),
                       ),
@@ -2020,14 +2046,14 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
                   ),
                   const SizedBox(height: 6),
                   ui.TextButton(
-                    onPressed: _resetPanel,
+                    onPressed: busy ? null : _resetPanel,
                     child: Text(tr("恢复自动读取路由器面板配置")),
                   ),
                 ],
               ),
 
               // 2. Live Core Switches (when connected)
-              if (ctrl.mihomoConnected) ...[
+              if (!ctrl.isPlugin && ctrl.hasLiveConfigs) ...[
                 const SizedBox(height: 16),
                 SheetSectionCard(
                   title: tr("内核实时开关 (立即生效)"),
@@ -2073,8 +2099,8 @@ class _OpenClashSettingsPageState extends State<OpenClashSettingsPage> {
               ],
 
               // 3. OpenClash Plugin UCI Settings
-              const SizedBox(height: 16),
-              SheetSectionCard(
+              if (!ctrl.isPlugin) const SizedBox(height: 16),
+              if (!ctrl.isPlugin) SheetSectionCard(
                 title: tr("OpenClash 插件配置 (/etc/config/openclash)"),
                 padding: const EdgeInsets.all(16),
                 children: [

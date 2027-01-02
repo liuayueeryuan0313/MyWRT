@@ -369,9 +369,19 @@ Future<T?> _showBottomSheet<T>(
       builder: (_, _) => Builder(builder: builder),
       detents: props.detents,
       fitsContent: true,
-      sheetBarrierColor: context.colorScheme.modalScrim,
+      sheetBarrierColor: _bottomSheetScrim(context),
       barrierLabel: UiLocalizations.of(context).close,
     ),
+  );
+}
+
+Color _bottomSheetScrim(BuildContext context) {
+  final scheme = context.colorScheme;
+  if (defaultTargetPlatform != TargetPlatform.iOS) return scheme.modalScrim;
+  // A floating sheet leaves the previous scene visible, including its dock.
+  // Give it a lighter barrier than an alert, particularly on dark pages.
+  return scheme.scrim.withValues(
+    alpha: scheme.brightness == Brightness.dark ? 0.32 : 0.15,
   );
 }
 
@@ -515,14 +525,13 @@ Future<T?> showSnapSheet<T>(
       );
     }
 
-    final barrierColor = context.colorScheme.modalScrim;
     final Future<T?> closed;
     if (isMobile) {
       final navigator = sheetNavigatorOf(context);
       closed = navigator.push(
         SnapSheetRoute<T>(
           builder: home,
-          sheetBarrierColor: barrierColor,
+          sheetBarrierColor: _bottomSheetScrim(context),
           barrierLabel: UiLocalizations.of(context).close,
         ),
       );

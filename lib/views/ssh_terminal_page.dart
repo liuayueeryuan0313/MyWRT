@@ -16,6 +16,7 @@ import '../data/ssh_service.dart';
 import '../data/app_logger.dart';
 import '../ui/app_icons.dart';
 import '../ui/dashboard_chrome.dart';
+import 'router_manager_sheet.dart' show showTerminalEditor;
 
 import 'package:maofan_router/ui/language.dart';
 
@@ -584,6 +585,11 @@ class _SshTerminalPageState extends State<SshTerminalPage>
           ),
         ],
         menuItemsBuilder: () => [
+          ui.PopupMenuItem(
+            label: tr("SSH 设置"),
+            glyph: AppIcons.settings,
+            onPressed: () => unawaited(showTerminalEditor(context, widget.store)),
+          ),
           ui.PopupMenuItem(
             label: tr("弹出键盘"),
             glyph: AppIcons.ssh,

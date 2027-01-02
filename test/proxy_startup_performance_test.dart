@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:maofan_router/data/mihomo_client.dart';
 import 'package:maofan_router/data/models.dart';
 import 'package:maofan_router/data/plugin_runtime.dart';
+import 'package:maofan_router/data/security_utils.dart';
 import 'package:maofan_router/data/ssh_service.dart';
 import 'package:maofan_router/data/ubus_client.dart';
 
@@ -41,6 +42,9 @@ class _Channel extends Fake implements SSHSession {
 }
 
 class _Session extends Fake implements SSHClient {
+  _Session(this.routerSession);
+  final String Function() routerSession;
+  int identityChecks = 0;
   final requests = <String>[];
   final channels = <_Channel>[];
   bool ended = false;
@@ -54,6 +58,12 @@ class _Session extends Fake implements SSHClient {
     SSHX11Config? x11,
     Map<String, String>? environment,
   }) async {
+    final nonce = RegExp(r"^nonce='([0-9a-f]{48})'").firstMatch(cmd);
+    if (nonce != null) {
+      identityChecks++;
+      final proof = sha256Hex(utf8.encode('${nonce[1]}:${routerSession()}'));
+      return _Channel('$proof\n');
+    }
     requests.add(cmd);
     final c = _Channel(reply, gate: gate);
     channels.add(c);
@@ -69,15 +79,18 @@ class _Session extends Fake implements SSHClient {
 }
 
 class _Service extends SshService {
+  String Function() routerSession = () => '';
   final sessions = <_Session>[];
   @override
   Future<SSHClient> connectClient(
     RouterProfile profile, {
     Duration timeout = const Duration(seconds: 9),
     bool persistHostKey = true,
+    Future<void> Function(SSHClient)? verifyClient,
   }) async {
-    final c = _Session();
+    final c = _Session(routerSession);
     sessions.add(c);
+    await verifyClient?.call(c);
     return c;
   }
 }
@@ -143,6 +156,25 @@ void main() {
     expect(denied.requests, ['openclash']);
   });
 
+  test('a stalled proof releases queued requests and a retry needs fresh proof', () async {
+    final stalled = Completer<void>();
+    var probes = 0;
+    final queue = FreshControllerProofs(
+      () => ++probes == 1 ? stalled.future : Future.value(),
+      batch: Duration.zero,
+      deadline: const Duration(milliseconds: 30),
+    );
+    final first = expectLater(queue.require(ControllerProofStage.connectedPeer),
+        throwsA(isA<TimeoutException>()));
+    await _until(() => probes == 1);
+    final second = expectLater(queue.require(ControllerProofStage.afterResponse),
+        throwsA(isA<TimeoutException>()));
+    await Future.wait([first, second]);
+    await queue.require(ControllerProofStage.connectedPeer);
+    expect(probes, 2);
+    stalled.complete();
+  });
+
   test('proofs share only waiting callers in the same phase; in-flight or post-response needs fresh observation', () async {
     final gates = <Completer<void>>[];
     final q = FreshControllerProofs(() {
@@ -197,6 +229,7 @@ void main() {
     client.sshProfileProvider = () => profile;
     int logins = 0, denials = 0, anonymous = 0, authenticated = 0;
     String active = '';
+    ssh.routerSession = () => active;
     bool expired = false, publicBoard = false, rejectLogin = false;
     server.listen((request) async {
       final req = jsonDecode(await utf8.decoder.bind(request).join()) as Map;
@@ -265,6 +298,7 @@ void main() {
     expect(denials, 1);
     expect(ssh.sessions.length, 1);
     final sess = ssh.sessions.single;
+    expect(sess.identityChecks, 1);
     expect(sess.requests.single, "/bin/sh -s -- 'openclash'");
     expect(
       utf8.decode(sess.channels.single.script),

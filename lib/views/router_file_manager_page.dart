@@ -7,11 +7,14 @@ import 'package:prism_ui/icons/icons.dart' as ui;
 import 'package:prism_ui/ios_control.dart';
 import 'package:prism_ui/prism_ui.dart' as ui;
 
+import 'router_manager_sheet.dart' show showTerminalEditor;
 import '../data/format_utils.dart';
 import '../data/router_file_service.dart';
 import '../data/router_store.dart';
+import '../data/ssh_service.dart';
 import '../ui/app_icons.dart';
 import '../ui/dashboard_chrome.dart';
+
 import 'package:maofan_router/ui/language.dart';
 
 class RouterFileManagerPage extends StatefulWidget {
@@ -30,20 +33,25 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
   List<RouterFileEntry>? _entries;
   String? _loadError;
   bool _busy = false;
+  bool _showProgress = false;
+  RouterFileEntry? _pending;
+  bool _copy = false;
+  final _offsets = <String, double>{};
   late final int _session;
-  late final String _endpoint;
+  late final Object _endpoint;
   bool _bindingInvalid = false;
-  String _currentEndpoint() {
-    final p = widget.store.terminalProfile;
-    return '${p.id}|${p.sshHost}|${p.sshPort}|${p.username}|${p.sshAuthMode}';
-  }
-  bool get _bindingCurrent => !_bindingInvalid &&
-      !widget.store.isDisposed && widget.store.sessionGen == _session &&
+  Object _currentEndpoint() =>
+      SshService.connectionSettings(widget.store.terminalProfile);
+  bool get _bindingCurrent =>
+      !_bindingInvalid &&
+      !widget.store.isDisposed &&
+      widget.store.sessionGen == _session &&
       _currentEndpoint() == _endpoint;
   void _validateBinding() {
     if (!mounted || _bindingCurrent || _bindingInvalid) return;
     _bindingInvalid = true;
     _files.close();
+    _pending = null;
     setState(() {
       _entries = null;
       _loadError = tr("路由器连接已切换，请重新打开文件管理");
@@ -84,10 +92,13 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
       _busy = true;
       _loadError = null;
     });
+    final indicator = Timer(const Duration(milliseconds: 240), () {
+      if (mounted) setState(() => _showProgress = true);
+    });
     try {
       return await operation();
     } catch (error) {
-      if (!mounted) return null;
+      if (!mounted || !_bindingCurrent) return null;
       if (_entries == null) {
         setState(() => _loadError = error.toString());
       } else {
@@ -95,15 +106,35 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
       }
       return null;
     } finally {
-      if (mounted) setState(() => _busy = false);
+      indicator.cancel();
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _showProgress = false;
+        });
+      }
     }
   }
 
   Future<void> _readDirectory(String path) async {
     final entries = await _files.list(path);
     if (!mounted || !_bindingCurrent) return;
-    if (path != _path && _scrollController.hasClients) {
-      _scrollController.jumpTo(0);
+    if (path != _path) {
+      if (_scrollController.hasClients) {
+        _offsets[_path] = _scrollController.offset;
+      }
+      final offset = _offsets[path] ?? 0;
+      if (_scrollController.hasClients) {
+        _scrollController.jumpTo(offset);
+      } else if (offset > 0) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _path == path && _scrollController.hasClients) {
+            _scrollController.jumpTo(
+              offset.clamp(0, _scrollController.position.maxScrollExtent),
+            );
+          }
+        });
+      }
     }
     setState(() {
       _path = path;
@@ -135,7 +166,7 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
       }
       return _files.readText(entry.path);
     });
-    if (!mounted || document == null) return;
+    if (!mounted || !_bindingCurrent || document == null) return;
     final saved = await Navigator.of(context).push<bool>(
       ui.CardPageRoute<bool>(
         builder: (_) => _RouterTextEditor(
@@ -173,29 +204,48 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
     }
   }
 
+  void _stage(RouterFileEntry entry, {required bool copy}) {
+    if (_busy || !_bindingCurrent) return;
+    setState(() {
+      _pending = entry;
+      _copy = copy;
+    });
+  }
+
   Future<void> _relocate(
     RouterFileEntry entry, {
     required String title,
     required bool absolutePath,
     bool copy = false,
+    bool here = false,
   }) async {
     final base = _path;
-    final initial = absolutePath ? entry.path : entry.name;
-    final destination = await _promptPath(
-      title: title,
-      initialValue: initial,
-      hintText: absolutePath ? tr("目标完整路径（含文件名）") : tr("新名称"),
-      resolve: absolutePath
-          ? RouterFilePath.absolute
-          : (name) => RouterFilePath.child(base, name),
-    );
+    final initial = absolutePath
+        ? RouterFilePath.child(base, entry.name)
+        : entry.name;
+    final destination = here && initial != entry.path
+        ? initial
+        : await _promptPath(
+            title: title,
+            initialValue: initial,
+            hintText: absolutePath ? tr("目标完整路径（含文件名）") : tr("新名称"),
+            resolve: absolutePath
+                ? RouterFilePath.absolute
+                : (name) => RouterFilePath.child(base, name),
+          );
     if (destination == null || destination == entry.path) return;
     await _perform(() async {
+      if (entry.kind == RouterFileKind.directory &&
+          destination.startsWith('${entry.path}/')) {
+        throw RouterFileException(tr("无法移入自身子目录"));
+      }
       if (copy) {
         await _files.copy(entry.path, destination);
       } else {
         await _files.move(entry, destination);
       }
+      if (!mounted || !_bindingCurrent) return;
+      if (_pending?.path == entry.path) setState(() => _pending = null);
       await _readDirectory(base);
     });
   }
@@ -203,7 +253,9 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
   Future<void> _delete(RouterFileEntry entry) async {
     final confirmed = await showConfirmDialog(
       context,
-      title: tr("删除{0}", [entry.kind == RouterFileKind.directory ? tr("文件夹") : tr("文件")]),
+      title: tr("删除{0}", [
+        entry.kind == RouterFileKind.directory ? tr("文件夹") : tr("文件"),
+      ]),
       message: tr("确定删除「{0}」？此操作无法撤销。", [entry.name]),
       confirmLabel: tr("删除"),
       destructive: true,
@@ -211,6 +263,7 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
     if (!confirmed || !mounted) return;
     await _perform(() async {
       await _files.delete(entry);
+      if (_pending?.path == entry.path) _pending = null;
       await _readDirectory(_path);
     });
   }
@@ -294,16 +347,13 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
       ui.PopupMenuItem(
         label: tr("移动"),
         glyph: AppIcons.folderShare,
-        onPressed: () =>
-            unawaited(_relocate(entry, title: tr("移动"), absolutePath: true)),
+        onPressed: () => _stage(entry, copy: false),
       ),
       if (file)
         ui.PopupMenuItem(
           label: tr("复制文件"),
           glyph: ui.Glyphs.copy,
-          onPressed: () => unawaited(
-            _relocate(entry, title: tr("复制文件"), absolutePath: true, copy: true),
-          ),
+          onPressed: () => _stage(entry, copy: true),
         ),
       ui.PopupMenuItem(
         label: tr("删除"),
@@ -326,50 +376,57 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
       RouterFileKind.link => (AppIcons.link, tr("符号链接")),
       RouterFileKind.other => (AppIcons.logs, tr("特殊文件")),
     };
-    return DashboardCard(
-      padding: const EdgeInsets.fromLTRB(14, 8, 5, 8),
-      onPressed: _busy || entry.kind == RouterFileKind.other
-          ? null
-          : () => unawaited(_open(entry)),
-      child: Row(
-        spacing: 11,
-        children: [
-          ui.GlyphIcon(glyph, size: 22, color: cs.primary),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 3,
-              children: [
-                Text(entry.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                if (detail != null)
+    return ui.ContextMenuRegion(
+      key: ValueKey(entry.path),
+      nativeMenuId: entry.path,
+      menuBuilder: (_) => _entryActions(entry),
+      child: DashboardCard(
+        padding: const EdgeInsets.fromLTRB(14, 8, 5, 8),
+        onPressed: entry.kind == RouterFileKind.other
+            ? null
+            : () => unawaited(_open(entry)),
+        child: Row(
+          spacing: 11,
+          children: [
+            ui.GlyphIcon(glyph, size: 22, color: cs.primary),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 3,
+                children: [
                   Text(
-                    detail,
-                    style: ui.AppTextStyle.caption1
-                        .of(context)
-                        .copyWith(color: cs.onSurfaceVariant),
+                    entry.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
-              ],
-            ),
-          ),
-          if (!_busy && IOSControl.enabled)
-            RowIconButton(
-              key: ValueKey(entry.path),
-              icon: const ui.GlyphIcon(ui.Glyphs.more),
-              tooltip: tr("{0} 的操作", [entry.name]),
-              menuItems: () => _entryActions(entry),
-            )
-          else if (!_busy)
-            ui.AppBarActionButton(
-              data: ui.IconButtonData(
-                glyph: ui.Glyphs.more,
-                tooltip: tr("{0} 的操作", [entry.name]),
-                onPressed: null,
-                menuItems: () => _entryActions(entry),
+                  if (detail != null)
+                    Text(
+                      detail,
+                      style: ui.AppTextStyle.caption1
+                          .of(context)
+                          .copyWith(color: cs.onSurfaceVariant),
+                    ),
+                ],
               ),
-            )
-          else
-            const SizedBox(width: 40),
-        ],
+            ),
+            if (IOSControl.enabled)
+              RowIconButton(
+                key: ValueKey(entry.path),
+                icon: const ui.GlyphIcon(ui.Glyphs.more),
+                tooltip: tr("{0} 的操作", [entry.name]),
+                menuItems: () => _entryActions(entry),
+              )
+            else
+              ui.AppBarActionButton(
+                data: ui.IconButtonData(
+                  glyph: ui.Glyphs.more,
+                  tooltip: tr("{0} 的操作", [entry.name]),
+                  onPressed: null,
+                  menuItems: () => _entryActions(entry),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -378,7 +435,7 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
     final entries = _entries;
     if (entries == null || entries.isEmpty) {
       return Center(
-        child: _busy
+        child: _entries == null && _loadError == null
             ? ui.ActivityIndicator(semanticLabel: tr("正在读取文件夹"))
             : Text(_loadError ?? tr("此文件夹为空"), textAlign: TextAlign.center),
       );
@@ -395,7 +452,10 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
   @override
   Widget build(BuildContext context) {
     return PopScope<void>(
-      canPop: !_busy,
+      canPop: !_bindingCurrent || (_path == '/' && !_busy),
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && !_busy && _path != '/') _goUp();
+      },
       child: ui.PrismScaffold(
         topBackdrop: const TopThemeGradient(),
         bar: RouterScaffoldBar(
@@ -403,14 +463,21 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
           showBack: true,
           pillActions: [
             ui.IconButton(
+              tooltip: tr("SSH 设置"),
+              onPressed: _showProgress
+                  ? null
+                  : () => unawaited(showTerminalEditor(context, widget.store)),
+              icon: const ui.GlyphIcon(AppIcons.settings, size: 20),
+            ),
+            ui.IconButton(
               tooltip: tr("刷新文件列表"),
-              onPressed: _busy ? null : () => unawaited(_load(_path)),
-              icon: _busy
+              onPressed: () => unawaited(_load(_path)),
+              icon: _showProgress
                   ? ui.ActivityIndicator(size: 18, semanticLabel: tr("处理中"))
                   : const ui.GlyphIcon(AppIcons.refresh, size: 20),
             ),
           ],
-          menuItemsBuilder: _busy || _entries == null
+          menuItemsBuilder: _entries == null
               ? null
               : () => [
                   ui.PopupMenuItem(
@@ -450,7 +517,7 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
                         ui.TonalButton(
                           size: ui.TonalButtonSize.compact,
                           label: tr("上一级"),
-                          onPressed: _busy ? null : _goUp,
+                          onPressed: _goUp,
                         ),
                       Expanded(
                         child: DashboardCard(
@@ -459,7 +526,7 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
                             horizontal: 12,
                             vertical: 9,
                           ),
-                          onPressed: _busy ? null : _goToPath,
+                          onPressed: _goToPath,
                           child: Row(
                             spacing: 8,
                             children: [
@@ -485,7 +552,58 @@ class _RouterFileManagerPageState extends State<RouterFileManagerPage> {
                       ),
                     ],
                   ),
-                  Expanded(child: _buildContents(context)),
+                  Expanded(
+                    child: AbsorbPointer(
+                      absorbing: _showProgress,
+                      child: _buildContents(context),
+                    ),
+                  ),
+                  if (_pending case final entry?)
+                    DashboardBlock(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        spacing: 8,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              entry.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          RowIconButton(
+                            tooltip: tr("目标完整路径（含文件名）"),
+                            onPressed: () => _relocate(
+                              entry,
+                              title: _copy ? tr("复制文件") : tr("移动"),
+                              absolutePath: true,
+                              copy: _copy,
+                            ),
+                            icon: const ui.GlyphIcon(AppIcons.edit, size: 17),
+                          ),
+                          ui.TonalButton(
+                            label: _copy ? tr("复制到此处") : tr("移动到此处"),
+                            onPressed: _showProgress
+                                ? null
+                                : () => _relocate(
+                                    entry,
+                                    title: _copy ? tr("复制文件") : tr("移动"),
+                                    absolutePath: true,
+                                    copy: _copy,
+                                    here: true,
+                                  ),
+                          ),
+                          RowIconButton(
+                            tooltip: tr("取消"),
+                            onPressed: () => setState(() => _pending = null),
+                            icon: const ui.GlyphIcon(ui.Glyphs.close, size: 16),
+                          ),
+                        ],
+                      ),
+                    ),
                 ],
               ),
             );

@@ -3,7 +3,8 @@ import 'models.dart';
 /// View style for the OpenClash Proxies tab (FlClash tabs vs Zashboard expanded cards).
 enum ProxyViewStyle {
   tabs('分组标签'),
-  expanded('展开列表');
+  expanded('展开列表'),
+  pairs('双列代理组');
 
   const ProxyViewStyle(this.label);
   final String label;

@@ -1,4 +1,5 @@
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
 import 'app_logger.dart';
 
 /// Shared Android and iOS bridge for settings, credentials and system dialogs.
@@ -9,8 +10,8 @@ class PrefsStore {
   PrefsStore.inMemory() : _nativeAvailable = false;
 
   static const _channel = MethodChannel('maofan_router/prefs');
-  static const fallbackVersionName = '1.7.3.270101.1';
-  static const fallbackBuildNumber = 38;
+  static const fallbackVersionName = '1.7.5.270102.2';
+  static const fallbackBuildNumber = 44;
 
   final Map<String, Object?> _cache = {};
   final Map<String, String> _secrets = {};
@@ -206,12 +207,29 @@ class PrefsStore {
   });
 
   Future<String> saveDiagnostic(String path, String name) async {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      final saved = await saveFile(
+        srcPath: path,
+        fileName: name,
+        mimeType: 'text/plain',
+      );
+      if (!saved) throw StateError('Export cancelled or failed');
+      return name;
+    }
     final saved = await _channel.invokeMethod<String>('saveDiagnostic', {
       'srcPath': path,
     });
-    if (saved == null || saved.isEmpty) throw StateError('Diagnostic not saved');
+    if (saved == null || saved.isEmpty) {
+      throw StateError('Diagnostic not saved');
+    }
     return saved;
   }
+
+  static Future<String?> androidUpdateDirectory() =>
+      _channel.invokeMethod<String>('updateDirectory');
+
+  Future<bool> installApk(String path) async =>
+      await _channel.invokeMethod<bool>('installApk', {'path': path}) ?? false;
 
   Future<bool> saveFile({
     required String srcPath,

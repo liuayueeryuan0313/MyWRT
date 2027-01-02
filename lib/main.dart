@@ -420,9 +420,9 @@ class _RouterShellState extends State<RouterShell>
     if (index == 2 && !_appsLoaded) {
       if (widget.store.autoConnecting) return;
       _appsLoaded = true;
-      unawaited(
-        widget.store.refreshApps(showIndicator: !widget.store.appsEverLoaded),
-      );
+      if (!widget.store.loadingApps) {
+        unawaited(widget.store.refreshApps());
+      }
     } else if (index == 3 && !_configLoaded) {
       if (widget.store.autoConnecting) return;
       _configLoaded = true;

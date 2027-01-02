@@ -22,7 +22,6 @@ Future<void> showWirelessSheet(BuildContext context, RouterStore store) {
   dismissKeyboardFocus();
   return ui.showSnapSheet<void>(
     context,
-    nativePresentation: true,
     builder: (_, _) => ui.NestedPagedSheet(
       builder: (_) => _WirelessSheetRoot(store: store),
     ),
@@ -52,7 +51,7 @@ class _WirelessSheetRootState extends State<_WirelessSheetRoot> {
 
     if (IOSControl.enabled) {
       // The initial notifications also rebuild the dashboard underneath
-      // the native sheet. Let both trees finish mounting first.
+      // the sheet. Let both trees finish mounting first.
       WidgetsBinding.instance.addPostFrameCallback((_) => loadIfNeeded());
     } else {
       loadIfNeeded();
@@ -192,7 +191,6 @@ class _WirelessPageState extends State<WirelessPage> {
     ui.showSnapSheet<void>(
       context,
       // Keep the editor and its save action above the list's live switches.
-      nativePresentation: IOSControl.enabled,
       builder: (_, _) => ui.NestedPagedSheet(
         builder: (_) => _WifiEditorSheet(store: widget.store, item: item),
       ),
@@ -1709,14 +1707,13 @@ class _InterfaceEditorSheetState extends State<_InterfaceEditorSheet> {
 // 3. NAT & UPnP Multi-Page Floating Bottom Sheet (NestedPagedSheet)
 // ============================================================================
 
-/// Opens a native Prism UI multi-page floating bottom window (`NestedPagedSheet`)
+/// Opens a Prism UI multi-page floating bottom window (`NestedPagedSheet`)
 /// combining NAT STUN diagnostics, UPnP active mappings, full backend UCI settings,
 /// and ACL permission rules.
 Future<void> showNatUpnpSheet(BuildContext context, RouterStore store) {
   unawaited(store.refreshUpnpOnly());
   return ui.showSheet<void>(
     context: context,
-    nativePresentation: true,
     props: ui.nestedPagedSheetProps,
     builder: (_) => ui.NestedPagedSheet(
       builder: (_) => _NatUpnpRootSheet(store: store),

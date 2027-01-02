@@ -20,7 +20,6 @@ Future<void> showRouterManagerSheet(BuildContext context, RouterStore store) {
   dismissKeyboardFocus();
   return ui.showSnapSheet<void>(
     context,
-    nativePresentation: true,
     builder: (_, _) => ui.NestedPagedSheet(
       builder: (_) => _RouterListPage(store: store),
     ),

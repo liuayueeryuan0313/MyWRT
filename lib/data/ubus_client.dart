@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
+
+import 'package:dartssh2/dartssh2.dart';
 
 import '../ui/language.dart';
 import 'app_logger.dart';
@@ -24,12 +27,14 @@ class UbusException implements Exception {
   final int? code;
   final bool authError;
   final bool accessDenied;
+  final bool retryThroughSsh;
 
   const UbusException(
     this.message, {
     this.code,
     this.authError = false,
     this.accessDenied = false,
+    this.retryThroughSsh = false,
   });
 
   @override
@@ -59,6 +64,7 @@ class UbusClient {
       _customPostOverride ?? demoBackend?.handleUbusPost;
   final TofuTlsPolicy _tlsPolicy;
   RouterProfile? Function()? sshProfileProvider;
+  RouterProfile? Function()? runtimeSshProfileProvider;
   SshService sshService = const SshService();
   HttpClient? _http;
   bool _disposed = false;
@@ -107,6 +113,59 @@ class UbusClient {
     } finally {
       _inspectionParams.remove(params);
     }
+  }
+
+  /// Prove the authenticated SSH server hosts the active rpcd session.
+  /// Only the fresh nonce goes into SSH. Neither the SID nor its expected
+  /// response leaves the app, and the router returns no plaintext sessions.
+  Future<void> verifyRouterSsh(SSHClient ssh) async {
+    final sid = _sid;
+    final binding = _authBinding;
+    if (_disposed ||
+        sid == null ||
+        sid == _zeroSid ||
+        !RegExp(r'^[0-9a-fA-F]{32}$').hasMatch(sid)) {
+      throw const UbusException('无法验证 SSH 与当前 LuCI 会话属于同一路由器');
+    }
+    final rng = Random.secure();
+    final nonce = List.generate(
+      24,
+      (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+    const timeout = Duration(seconds: 6);
+    final expected = sha256Hex(utf8.encode('$nonce:$sid'));
+    final script =
+        "nonce='$nonce'; "
+        r'''
+[ "$(id -u)" = 0 ] || exit 1
+ubus call session list |
+  sed -n 's/^[[:space:]]*"ubus_rpc_session":[[:space:]]*"\([0-9a-fA-F]\{32\}\)".*$/\1/p' |
+  while IFS= read -r sid; do
+    [ "$sid" != 00000000000000000000000000000000 ] || continue
+    printf '%s:%s' "$nonce" "$sid" | busybox sha256sum | cut -d ' ' -f 1
+  done
+''';
+    SSHSession? channel;
+    try {
+      channel = await ssh.execute(script).timeout(timeout);
+      final results = await Future.wait([
+        utf8.decodeStream(channel.stdout),
+        utf8.decodeStream(channel.stderr),
+      ]).timeout(timeout);
+      await channel.done.timeout(timeout);
+      if (channel.exitCode == 0 &&
+          !_disposed &&
+          binding == _authBinding &&
+          sid == _sid &&
+          results.first.split('\n').contains(expected)) {
+        return;
+      }
+    } catch (_) {
+      // SSH may be reachable but unable to inspect the router's rpcd session.
+    } finally {
+      channel?.close();
+    }
+    throw const UbusException('无法验证 SSH 与当前 LuCI 会话属于同一路由器');
   }
 
   // On rpcd an expired SID and an ACL-denied file.exec both return status
@@ -894,9 +953,14 @@ class UbusClient {
     Map<String, dynamic> params,
   ) => AppLogger.instance.trace('ubus.trySshFallbackForUbus', () async {
     if (postOverride != null) return null;
-    final profile = sshProfileProvider?.call();
-    if (profile == null || isDisposed ||
-        profile.sshHost != Uri.tryParse(baseUrl)?.host) {
+    final limited = _inspectionParams.contains(params);
+    final provider = limited
+        ? runtimeSshProfileProvider ?? sshProfileProvider
+        : sshProfileProvider;
+    final profile = provider?.call();
+    if (profile == null ||
+        isDisposed ||
+        (!limited && profile.sshHost != Uri.tryParse(baseUrl)?.host)) {
       return null;
     }
     if (profile.password.isEmpty && !profile.hasPrivateKey) return null;
@@ -910,10 +974,9 @@ class UbusClient {
     }) async {
       try {
         final sid = _sid, binding = _authBinding, base = _baseUrl;
-        final limited = _inspectionParams.contains(params);
         final key = RuntimeSshLease.scope(profile,sid ?? '',base);
         bool unchanged() {
-          final now = sshProfileProvider?.call();
+          final now = provider?.call();
           return !_disposed && sid != null && _sid == sid && _authBinding == binding &&
               _baseUrl == base && now != null && RuntimeSshLease.scope(now,sid,base) == key;
         }
@@ -925,10 +988,25 @@ class UbusClient {
         final input = limited ? a[1] : null;
         final remote = limited ? '/bin/sh -s -- ${shellQuote(a[3])}' : command;
         var r = limited && pinned
-            ? await _inspectionSsh.run(service:sshService,profile:profile,binding:key,current:unchanged,command:remote,timeout:timeout,input:input)
-            : await sshService.runCommand(profile, remote, timeout: timeout, stdinText:input);
+            ? await _inspectionSsh.run(
+                service: sshService,
+                profile: profile,
+                binding: key,
+                current: unchanged,
+                command: remote,
+                timeout: timeout,
+                input: input,
+                verifyClient: verifyRouterSsh,
+              )
+            : await sshService.runCommand(
+                profile,
+                remote,
+                timeout: timeout,
+                stdinText: input,
+                verifyClient: limited ? verifyRouterSsh : null,
+              );
         if (limited && !unchanged()) {
-          final now = sshProfileProvider?.call();
+          final now = provider?.call();
           // The old one-shot TOFU connection may just have installed this
           // profile's first key. Discard its proof and freshly re-run over a
           // pinned channel, only if every other binding component matches.
@@ -939,11 +1017,21 @@ class UbusClient {
           }
           final fixed = RuntimeSshLease.scope(now,sid,base);
           bool fresh() {
-            final live = sshProfileProvider?.call();
+            final live = provider?.call();
             return !_disposed && sid == _sid && binding == _authBinding && base == _baseUrl &&
                 live != null && RuntimeSshLease.scope(live,sid,base) == fixed;
           }
-          r = await _inspectionSsh.run(service:sshService,profile:now,binding:fixed,current:fresh,command:remote,timeout:timeout,input:input);
+
+          r = await _inspectionSsh.run(
+            service: sshService,
+            profile: now,
+            binding: fixed,
+            current: fresh,
+            command: remote,
+            timeout: timeout,
+            input: input,
+            verifyClient: verifyRouterSsh,
+          );
           if (!fresh()) return null;
         }
         // file.exec must return the actual status code, even on command error.
@@ -966,7 +1054,7 @@ class UbusClient {
       if (cmd.isEmpty) return null;
       final args = asList(params['params']).map((e) => e.toString());
       final parts = [shellQuote(cmd), for (final a in args) shellQuote(a)];
-      return run(parts.join(' '), timeout: const Duration(seconds: 90),
+      return run(parts.join(' '), timeout: Duration(seconds: limited ? 8 : 90),
           includeExitStatus: true);
     }
 
@@ -1503,19 +1591,23 @@ class UbusClient {
   Future<List<WifiConfigItem>> fetchWifiConfigs(
     List<RadioSummary> liveRadios,
   ) => AppLogger.instance.trace('ubus.fetchWifiConfigs', () async {
-    final uciRes = await call('uci', 'get', {'config': 'wireless'});
-    Map<String, dynamic> liveStatus = const {};
-    // luci-rpc.getWirelessDevices is allowed in default rpcd ACLs where
-    // network.wireless.status is often restricted (status 6).
-    try {
-      liveStatus = await call('luci-rpc', 'getWirelessDevices');
-    } catch (_) {
+    final uciFuture = call('uci', 'get', {'config': 'wireless'});
+
+    Future<Map<String, dynamic>> readLiveStatus() async {
+      // LuCI is allowed by default rpcd ACLs where network.wireless often is not.
       try {
-        liveStatus = await call('network.wireless', 'status');
-      } catch (_) {}
+        return await call('luci-rpc', 'getWirelessDevices');
+      } catch (_) {
+        try {
+          return await call('network.wireless', 'status');
+        } catch (_) {
+          return const {};
+        }
+      }
     }
 
-    var items = parseWifiConfigs(uciRes, liveStatus, liveRadios);
+    final liveFuture = readLiveStatus();
+    final items = parseWifiConfigs(await uciFuture, await liveFuture, liveRadios);
 
     // Detect Wi-Fi 7 MLO interfaces (`mld-*`) before issuing any direct ubus
     // `iwinfo` RPC that could crash `rpcd-mod-iwinfo` (MaoFan Issue #11).
@@ -1531,7 +1623,8 @@ class UbusClient {
     // If any active AP still has 0 clients and we know its live ifname (or no
     // snapshot radios matched), query iwinfo.assoclist directly for ground truth
     // (skipped on Wi-Fi 7 MLO routers where ubus iwinfo crashes rpcd).
-    final liveByDev = {for (final r in liveRadios) r.device: r};
+    if (detectedMldWifi || items.isEmpty) return items;
+    final liveDevices = {for (final r in liveRadios) r.device};
     final enriched = <WifiConfigItem>[];
     for (final item in items) {
       final ifname = item.liveIfname;
@@ -1540,7 +1633,7 @@ class UbusClient {
           ifname != null &&
           ifname.isNotEmpty &&
           !isMldWirelessDevice(ifname) &&
-          !liveByDev.containsKey(ifname)) {
+          !liveDevices.contains(ifname)) {
         try {
           final assoc = await call('iwinfo', 'assoclist', {'device': ifname});
           final count = asList(assoc['results']).length;
@@ -1938,7 +2031,7 @@ class UbusClient {
   });
 
   Future<List<NetworkInterfaceDetail>> fetchNetworkInterfaces({
-    Map<String, NetworkDeviceStatus>? deviceStatuses,
+    FutureOr<Map<String, NetworkDeviceStatus>>? deviceStatuses,
   }) => AppLogger.instance.trace('ubus.fetchNetworkInterfaces', () async {
     final dumpFuture = call('network.interface', 'dump');
     final uciFuture = call(
@@ -1947,7 +2040,7 @@ class UbusClient {
       {'config': 'network'},
     ).catchError((_) => const <String, dynamic>{});
     final devFuture = deviceStatuses != null
-        ? Future.value(deviceStatuses)
+        ? Future<Map<String, NetworkDeviceStatus>>.value(deviceStatuses)
         : fetchDeviceStatuses().catchError(
             (_) => const <String, NetworkDeviceStatus>{},
           );
@@ -2244,14 +2337,11 @@ class UbusClient {
     } catch (_) {}
   });
 
-  // Cosmetic only: never use a version string/cache for a controller proof.
-  ({ControllerOwner owner, String? sid, String base, String version, DateTime at})?
-      _coreVersionHint;
-
   Future<OpenClashSummary> fetchOpenClashSummary(
     List<RouterService>? cachedServices, {
     OpenClashSummary? previous,
     bool forceVersionProbe = false,
+    void Function(Future<OpenClashSummary> Function())? deferVersions,
   }) => AppLogger.instance.trace('ubus.fetchOpenClashSummary', () async {
     final svcs = cachedServices ??
         await fetchServices().catchError((_) => const <RouterService>[]);
@@ -2271,23 +2361,10 @@ class UbusClient {
       }
     }
 
-    // Fetch UCI config and lightweight version files in parallel (~40ms total).
-    final fastBatch = await Future.wait<Map<String, dynamic>>([
-      oc == null
-          ? Future.value(uciRes)
-          : call('uci', 'get', {'config': 'openclash'})
-                .catchError((_) => const <String, dynamic>{}),
-      call('file', 'read', {
-        'path': '/etc/openclash/openclash_version',
-        'base64': false,
-      }).catchError((_) => const <String, dynamic>{}),
-      call('file', 'read', {
-        'path': '/usr/share/openclash/res/openclash_version',
-        'base64': false,
-      }).catchError((_) => const <String, dynamic>{}),
-    ]);
-
-    final uciAll = asMap(fastBatch[0]['values']);
+    final stateFuture = isDemo ? null : openClashState(oc);
+    final uciAll = oc == null
+        ? asMap(uciRes['values'])
+        : await readProxyUci('openclash');
     var v = asMap(uciAll['config']);
     if (v.isEmpty) {
       for (final entry in uciAll.entries) {
@@ -2300,7 +2377,7 @@ class UbusClient {
     }
     // Some rpcd builds return the section's options directly without .type.
     if (v.isEmpty) v = uciAll;
-    final state = isDemo ? null : await openClashState(oc);
+    final state = await stateFuture;
     final isRunning = isDemo ? (oc?.running ?? false) : state?.owner != null;
     final isEnabled = oc?.enabled ?? asBool(v['enable']);
     final enMode = asStr(v['en_mode']);
@@ -2310,68 +2387,8 @@ class UbusClient {
     final metaCore = asBool(v['enable_meta_core']);
     final configPath = asStr(v['config_path']);
 
-    String? pluginVersion;
-    for (final res in [fastBatch[1], fastBatch[2]]) {
-      final line =
-          (res['data']?.toString() ?? '').trim().split('\n').first.trim();
-      if (line.isNotEmpty && line.length <= 48) {
-        pluginVersion = line;
-        break;
-      }
-    }
-    pluginVersion ??= forceVersionProbe ? null : previous?.pluginVersion;
-
-    final versionHint = _coreVersionHint;
-    final probeOwner = state?.owner;
-    final versionSid = sessionId, versionBase = baseUrl;
-    String? coreVersion = !forceVersionProbe && versionHint != null &&
-            probeOwner != null && versionHint.owner == probeOwner &&
-            versionHint.sid == versionSid && versionHint.base == versionBase &&
-            DateTime.now().difference(versionHint.at) < const Duration(minutes: 1)
-        ? versionHint.version : null;
-
-    // Only run heavier shell probes when version isn't cached yet, and run in parallel.
-    final slowProbes = <Future<void>>[];
-    if (pluginVersion == null) {
-      slowProbes.add(() async {
-        try {
-          final detected = await readOpenClashPluginVersion();
-          if (detected != null && detected.isNotEmpty) {
-            pluginVersion = detected;
-          }
-        } catch (_) {}
-      }());
-    }
-    if (isRunning && coreVersion == null) {
-      slowProbes.add(() async {
-        try {
-          final res = await call('file', 'exec', {
-            'command': '/bin/sh',
-            'params': [
-              '-c',
-              '/etc/openclash/core/clash_meta -v 2>/dev/null || /etc/openclash/core/clash -v 2>/dev/null',
-            ],
-          });
-          final out = (asStr(res['stdout']) ?? '').trim();
-          if (out.isNotEmpty) {
-            final m = RegExp(
-              r'(?:alpha-[a-zA-Z0-9]+|v\d+\.\d+(?:\.\d+)*[^\s]*)',
-            ).firstMatch(out);
-            final detected = m?.group(0) ?? out.split('\n').first.trim();
-            coreVersion = detected;
-            if (!isDisposed && probeOwner != null && sessionId == versionSid && baseUrl == versionBase) {
-              _coreVersionHint = (owner: probeOwner, sid: versionSid, base: versionBase,
-                version: detected, at: DateTime.now());
-            }
-          }
-        } catch (_) {}
-      }());
-    }
-    if (slowProbes.isNotEmpty) {
-      await Future.wait(slowProbes);
-    }
-
-    return OpenClashSummary(
+    final sameCore = state?.owner != null && state?.owner == previous?.owner;
+    final summary = OpenClashSummary(
       installed: true,
       running: isRunning,
       statusKnown: state?.known ?? true,
@@ -2383,10 +2400,49 @@ class UbusClient {
       dashboardPassword: dashPassword,
       metaCore: metaCore,
       configPath: configPath,
-      coreVersion: coreVersion,
-      pluginVersion: pluginVersion,
+      coreVersion: sameCore ? previous?.coreVersion : null,
+      pluginVersion: previous?.pluginVersion,
     );
+
+    // Version labels are cosmetic. Don't hold up the card, or start another
+    // core just to rediscover the version of the same verified process.
+    final binding = authBinding;
+    Future<OpenClashSummary> versions() async {
+      if (isDisposed || binding != authBinding) return summary;
+      final (plugin, core) = await (
+        forceVersionProbe || summary.pluginVersion == null
+            ? readOpenClashPluginVersion().catchError((_) => null)
+            : Future.value(summary.pluginVersion),
+        isRunning && (forceVersionProbe || summary.coreVersion == null)
+            ? _readOpenClashCoreVersion()
+            : Future.value(summary.coreVersion),
+      ).wait;
+      return summary.copyWith(coreVersion: core, pluginVersion: plugin);
+    }
+
+    if (deferVersions == null) return versions();
+    deferVersions(versions);
+    return summary;
   });
+
+  Future<String?> _readOpenClashCoreVersion() async {
+    try {
+      final res = await call('file', 'exec', {
+        'command': '/bin/sh',
+        'params': [
+          '-c',
+          '/etc/openclash/core/clash_meta -v 2>/dev/null || /etc/openclash/core/clash -v 2>/dev/null',
+        ],
+      });
+      final out = (asStr(res['stdout']) ?? '').trim();
+      if (out.isEmpty) return null;
+      return RegExp(r'(?:alpha-[a-zA-Z0-9]+|v\d+\.\d+(?:\.\d+)*[^\s]*)')
+              .firstMatch(out)?.group(0) ??
+          out.split('\n').first.trim();
+    } catch (_) {
+      return null;
+    }
+  }
 
   Future<HomeProxyProcessStatus> fetchHomeProxyProcessStatus() async {
     try {
@@ -2445,9 +2501,12 @@ class UbusClient {
     }
   }
 
-  Future<List<RouterService>> fetchServices() => AppLogger.instance.trace('ubus.fetchServices', () async {
+  Future<List<RouterService>> fetchServices({
+    void Function(List<RouterService>)? onInitRows,
+  }) => AppLogger.instance.trace('ubus.fetchServices', () async {
     final res = await call('rc', 'list');
     final services = parseServices(res);
+    onInitRows?.call(List.unmodifiable(services));
     final homeProxyIndex = services.indexWhere((s) => s.name == 'homeproxy');
     if (homeProxyIndex >= 0) {
       final svc = services[homeProxyIndex];

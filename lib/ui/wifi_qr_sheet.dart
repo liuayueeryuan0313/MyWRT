@@ -21,7 +21,6 @@ Future<void> showWifiQrSheet(BuildContext context, RouterStore store) {
   dismissKeyboardFocus();
   return ui.showSnapSheet<void>(
     context,
-    nativePresentation: true,
     builder: (_, _) => _WifiQrSheet(store: store),
   );
 }
@@ -80,7 +79,7 @@ class _WifiQrSheetState extends State<_WifiQrSheet> {
     }
 
     if (IOSControl.enabled) {
-      // The native route mounts while dashboard listeners are still active.
+      // The sheet mounts while dashboard listeners are still active.
       WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(load()));
     } else {
       unawaited(load());

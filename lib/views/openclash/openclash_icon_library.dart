@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
+import 'dart:ui' show instantiateImageCodec;
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart' as ui;
@@ -48,15 +51,18 @@ class ProxyGroupIconAvatar extends StatelessWidget {
     this.size = 24,
     this.radius,
     this.showPlaceholder = false,
+    this.fallbackName,
   });
 
   final String? url;
   final double size;
   final double? radius;
   final bool showPlaceholder;
+  final String? fallbackName;
 
   Widget _fallback(BuildContext context) {
-    if (!showPlaceholder) return const SizedBox.shrink();
+    final name = fallbackName?.trim() ?? '';
+    if (!showPlaceholder && name.isEmpty) return const SizedBox.shrink();
     final cs = context.colorScheme;
     final r = radius ?? (size * 0.28).clamp(5.0, 10.0);
     return Container(
@@ -67,11 +73,17 @@ class ProxyGroupIconAvatar extends StatelessWidget {
         shape: ui.AppShape.all(r),
       ),
       alignment: Alignment.center,
-      child: ui.GlyphIcon(
-        AppIcons.palette,
-        size: (size * 0.56).clamp(11.0, 18.0),
-        color: cs.onSurfaceVariant.withValues(alpha: 0.72),
-      ),
+      child: name.isNotEmpty
+          ? Text(
+              name.characters.first.toUpperCase(),
+              style: ui.AppTextStyle.caption1.of(context, emphasized: true)
+                  .copyWith(color: cs.primary, fontSize: size * 0.52),
+            )
+          : ui.GlyphIcon(
+              AppIcons.palette,
+              size: (size * 0.56).clamp(11.0, 18.0),
+              color: cs.onSurfaceVariant.withValues(alpha: 0.72),
+            ),
     );
   }
 
@@ -106,16 +118,10 @@ class ProxyGroupIconAvatar extends StatelessWidget {
         errorBuilder: (_, _, _) => _fallback(context),
       );
     } else {
-      img = Image.network(
-        raw,
-        width: size,
-        height: size,
-        cacheWidth: cachePx,
-        cacheHeight: cachePx,
-        fit: BoxFit.cover,
-        filterQuality: FilterQuality.medium,
-        gaplessPlayback: true,
-        errorBuilder: (_, _, _) => _fallback(context),
+      img = _RemoteIcon(
+        url: raw,
+        pixels: cachePx,
+        fallback: _fallback(context),
       );
     }
 
@@ -124,6 +130,165 @@ class ProxyGroupIconAvatar extends StatelessWidget {
       child: SizedBox(width: size, height: size, child: img),
     );
   }
+}
+
+// The library JSON only contains URLs. Keep validated artwork
+// across panel changes and app restarts, including offline launches.
+class _RemoteIcon extends StatefulWidget {
+  const _RemoteIcon({
+    required this.url,
+    required this.pixels,
+    required this.fallback,
+  });
+  final String url;
+  final int pixels;
+  final Widget fallback;
+
+  @override
+  State<_RemoteIcon> createState() => _RemoteIconState();
+}
+
+class _RemoteIconState extends State<_RemoteIcon> {
+  static bool _storageUnavailable = false;
+  static final _folder = _openFolder();
+  static final _pending = <String, Future<File?>>{};
+  static final _http = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 6)
+    ..maxConnectionsPerHost = 5;
+  late Future<File?> _file = _load(widget.url);
+
+  static Future<Directory?> _openFolder() async {
+    try {
+      final path = await const MethodChannel('maofan_router/prefs')
+          .invokeMethod<String>('iconDirectory');
+      if (path == null) {
+        throw const FileSystemException('Missing icon directory');
+      }
+      final folder = await Directory(path).create(recursive: true);
+      unawaited(_trim(folder));
+      return folder;
+    } catch (_) {
+      _storageUnavailable = true;
+      return null;
+    }
+  }
+
+  static Future<void> _trim(Directory folder) async {
+    try {
+      final items = <(File, FileStat)>[];
+      var size = 0;
+      await for (final entry in folder.list(followLinks: false)) {
+        if (entry is! File) continue;
+        final stat = await entry.stat();
+        items.add((entry, stat));
+        size += stat.size;
+      }
+      items.sort((a, b) => a.$2.modified.compareTo(b.$2.modified));
+      for (final (file, stat) in items) {
+        if (size <= 32 * 1024 * 1024) break;
+        await file.delete();
+        size -= stat.size;
+      }
+    } on FileSystemException {
+      /* a concurrent cleanup is harmless */
+    }
+  }
+
+  static Future<File?> _load(String url) => _pending.putIfAbsent(
+    url,
+    () => _fetch(url).whenComplete(() {
+      _pending.remove(url);
+    }),
+  );
+
+  static String _originalUrl(String url) => url.replaceFirstMapped(
+    RegExp(r'^https://testingcf\.jsdelivr\.net/gh/([^/]+/[^/@]+)@([^/]+)/'),
+    (m) => 'https://raw.githubusercontent.com/${m[1]}/${m[2]}/',
+  );
+
+  static Future<File?> _fetch(String url) async {
+    final folder = await _folder;
+    if (folder == null) return null;
+    final key = sha256.convert(utf8.encode(_originalUrl(url)));
+    final file = File('${folder.path}/$key');
+    try {
+      if (await file.exists()) return file;
+      final request = await _http
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 10));
+      final response = await request.close().timeout(
+        const Duration(seconds: 10),
+      );
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.timeout(const Duration(seconds: 8))) {
+        if (response.statusCode != 200 ||
+            bytes.length + chunk.length > 1024 * 1024) {
+          return null;
+        }
+        bytes.add(chunk);
+      }
+      if (bytes.isEmpty) return null;
+      final data = bytes.takeBytes();
+      final codec = await instantiateImageCodec(
+        data,
+        targetWidth: 32,
+        targetHeight: 32,
+      );
+      try {
+        final frame = await codec.getNextFrame();
+        frame.image.dispose();
+      } finally {
+        codec.dispose();
+      }
+      final tmp = File('${file.path}.part');
+      await tmp.writeAsBytes(data);
+      return await tmp.rename(file.path);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  void didUpdateWidget(_RemoteIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.url != oldWidget.url) _file = _load(widget.url);
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<File?>(
+    future: _file,
+    builder: (context, state) {
+      if (state.connectionState != ConnectionState.done) return widget.fallback;
+      final file = state.data;
+      if (file == null) {
+        final raw = _originalUrl(widget.url);
+        if (raw != widget.url) {
+          return _RemoteIcon(
+            url: raw,
+            pixels: widget.pixels,
+            fallback: widget.fallback,
+          );
+        }
+        if (_storageUnavailable) {
+          return Image.network(
+            raw,
+            cacheWidth: widget.pixels,
+            cacheHeight: widget.pixels,
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => widget.fallback,
+          );
+        }
+        return widget.fallback;
+      }
+      return Image.file(
+        file,
+        cacheWidth: widget.pixels,
+        cacheHeight: widget.pixels,
+        fit: BoxFit.cover,
+        errorBuilder: (_, _, _) => widget.fallback,
+      );
+    },
+  );
 }
 
 /// Opens the native Prism UI Zashboard-compatible Proxy Group Icon Library sheet.

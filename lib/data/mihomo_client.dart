@@ -6,6 +6,7 @@ import 'app_logger.dart';
 import 'json_offload.dart';
 import 'models.dart';
 import 'openclash_models.dart';
+import 'plugin_runtime.dart' show ControllerPeer;
 import 'security_utils.dart';
 
 enum ControllerProofStage {
@@ -22,23 +23,37 @@ class FreshControllerProofs {
   FreshControllerProofs(
     this.verify, {
     this.batch = const Duration(milliseconds: 6),
+    this.verifyPeers,
+    this.deadline = const Duration(seconds: 7),
+    this.onTimeout,
   });
   final Future<void> Function() verify;
+  final Future<void> Function(Set<ControllerPeer>)? verifyPeers;
   final Duration batch;
-  final _waiting = <ControllerProofStage, Completer<void>>{};
+  final Duration deadline;
+  final void Function()? onTimeout;
+  final _waiting =
+      <
+        ControllerProofStage,
+        ({Completer<void> done, Future<void> future, Set<ControllerPeer> peers})
+      >{};
   bool _busy = false;
   bool get pending => _busy || _waiting.isNotEmpty;
 
-  Future<void> require(ControllerProofStage stage) {
+  Future<void> require(ControllerProofStage stage, {ControllerPeer? peer}) {
     final existing = _waiting[stage];
-    if (existing != null) return existing.future;
+    if (existing != null) {
+      if (peer != null) existing.peers.add(peer);
+      return existing.future;
+    }
     final waiter = Completer<void>();
-    _waiting[stage] = waiter;
+    final result = waiter.future.timeout(deadline * 2);
+    _waiting[stage] = (done: waiter, future: result, peers: {?peer});
     if (!_busy) {
       _busy = true;
       unawaited(_drain());
     }
-    return waiter.future;
+    return result;
   }
 
   Future<void> _drain() async {
@@ -46,10 +61,21 @@ class FreshControllerProofs {
     while (_waiting.isNotEmpty) {
       final group = _waiting.remove(_waiting.keys.first)!;
       try {
-        await verify();
-        group.complete();
+        final proof = group.peers.isNotEmpty && verifyPeers != null
+            ? verifyPeers!(group.peers)
+            : verify();
+        await proof.timeout(deadline);
+        group.done.complete();
       } catch (error, stack) {
-        group.completeError(error, stack);
+        if (error is TimeoutException) {
+          onTimeout?.call();
+          final pendingGroups = _waiting.values.toList();
+          _waiting.clear();
+          for (final pending in pendingGroups) {
+            pending.done.completeError(error, stack);
+          }
+        }
+        group.done.completeError(error, stack);
       }
     }
     _busy = false;
@@ -57,9 +83,10 @@ class FreshControllerProofs {
 }
 
 class MihomoException implements Exception {
-  const MihomoException(this.message, {this.statusCode});
+  const MihomoException(this.message, {this.statusCode, this.retryThroughSsh = false});
   final String message;
   final int? statusCode;
+  final bool retryThroughSsh;
 
   @override
   String toString() => message;
@@ -90,6 +117,58 @@ class MihomoClient {
   }
 
   Future<void> Function(ControllerProofStage stage)? authorize;
+  Future<void> Function(ControllerPeer)? authorizePeer;
+  final _socketsByLocalPort = <int, ControllerPeer>{};
+
+  void trackDirectConnections() {
+    final destination = InternetAddress.tryParse(_baseUri.host);
+    if (destination == null) {
+      throw const MihomoException('控制器地址尚未验证');
+    }
+    _http.connectionFactory = (uri, proxyHost, proxyPort) async {
+      if (_closed ||
+          proxyHost != null ||
+          uri.host != _baseUri.host ||
+          uri.port != _baseUri.port) {
+        throw const MihomoException('控制器连接地址与已验证端点不一致');
+      }
+      // Socket.address on an outbound dart:io socket can report the dialed
+      // address. Compare against the actual device interfaces and require one
+      // matching full TCP tuple on the router instead.
+      final interfaces = await NetworkInterface.list(
+        includeLoopback: true,
+        includeLinkLocal: true,
+        type: destination.type,
+      );
+      final localAddresses = interfaces.expand((i) => i.addresses).toSet();
+      final task = await Socket.startConnect(destination, uri.port);
+      final socket = task.socket.then((socket) {
+        if (_closed) {
+          socket.destroy();
+          throw const MihomoException('控制器已断开');
+        }
+        final connection = (
+          localAddresses: localAddresses,
+          localPort: socket.port,
+          remoteAddress: socket.remoteAddress,
+          remotePort: socket.remotePort,
+        );
+        _socketsByLocalPort[connection.localPort] = connection;
+        void forget() {
+          if (_socketsByLocalPort[connection.localPort] == connection) {
+            _socketsByLocalPort.remove(connection.localPort);
+          }
+        }
+
+        unawaited(
+          socket.done.then((_) => forget(), onError: (Object _) => forget()),
+        );
+        return socket;
+      });
+      return ConnectionTask.fromSocket(socket, task.cancel);
+    };
+  }
+
   Future<void> _checkOwner(ControllerProofStage stage) async {
     if (_closed) throw const MihomoException('控制器已断开');
     await authorize?.call(stage);
@@ -111,7 +190,17 @@ class MihomoClient {
           throw const MihomoException('控制器连接地址与已验证端点不一致');
         }
       }
-      await _checkOwner(ControllerProofStage.connectedPeer);
+      final verifyPeer = authorizePeer;
+      if (verifyPeer != null) {
+        final peer = _socketsByLocalPort[request.connectionInfo?.localPort];
+        if (peer == null) {
+          throw const MihomoException('无法验证实际 TCP 连接属于当前控制器，请改用 SSH 隧道');
+        }
+        await verifyPeer(peer);
+        if (_closed) throw const MihomoException('控制器已断开');
+      } else {
+        await _checkOwner(ControllerProofStage.connectedPeer);
+      }
     } catch (_) {
       // abort completes done with an exception; a request which was never
       // handed to the caller must not leak that unobserved future.
@@ -213,7 +302,7 @@ class MihomoClient {
       });
     }
     try {
-      await _checkOwner(ControllerProofStage.beforeConnect);
+      if (authorizePeer == null) await _checkOwner(ControllerProofStage.beforeConnect);
       final req = await _http.openUrl(method, uri).timeout(effectiveTimeout);
       await _prepare(req);
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
@@ -267,10 +356,11 @@ class MihomoClient {
     } on MihomoException {
       rethrow;
     } on TimeoutException {
-      throw MihomoException('连接 Mihomo 面板超时 (${uri.host}:${uri.port})');
+      throw MihomoException('连接 Mihomo 面板超时 (${uri.host}:${uri.port})', retryThroughSsh: true);
     } on SocketException catch (e) {
       throw MihomoException(
         '无法连接 Mihomo 面板 (${uri.host}:${uri.port})：${e.osError?.message ?? e.message}',
+        retryThroughSsh: true,
       );
     } on HandshakeException catch (e) {
       throw MihomoException('TLS 握手失败：${e.message}');
@@ -297,7 +387,7 @@ class MihomoClient {
         StreamSubscription<String>? sub;
         Timer? timer;
         try {
-          await _checkOwner(ControllerProofStage.beforeConnect);
+          if (authorizePeer == null) await _checkOwner(ControllerProofStage.beforeConnect);
           req = await _http.getUrl(uri).timeout(const Duration(seconds: 4));
           await _prepare(req);
           if (secret.isNotEmpty) {
@@ -707,7 +797,7 @@ class MihomoClient {
     if (_closed) throw const MihomoException('Mihomo 客户端已关闭');
     AppLogger.instance.event('mihomo.ws.connect', {'resource': path});
     final uri = _buildWsUri(path, query);
-    await _checkOwner(ControllerProofStage.beforeConnect);
+    if (authorizePeer == null) await _checkOwner(ControllerProofStage.beforeConnect);
     var timedOutOrClosed = false;
     final connectFuture = WebSocket.connect(
       uri.toString(),

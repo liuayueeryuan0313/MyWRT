@@ -92,14 +92,18 @@ class _DiagnosticCaptureState extends State<DiagnosticCapture> {
               ),
               Text(
                 switch (state) {
-                  CaptureState.retry => tr('保存失败，请检查存储空间和权限后重试。'),
+                  CaptureState.retry =>
+                    Platform.isIOS
+                        ? tr('未保存，可重新选择位置。')
+                        : tr('保存失败，请检查存储空间和权限后重试。'),
                   CaptureState.failed => tr('无法写入日志，请检查存储空间后重新采集。'),
-                  _ when log.savedPath != null => tr('已保存到 {0}', [
-                    log.savedPath!,
-                  ]),
+                  _ when log.savedPath != null =>
+                    Platform.isIOS
+                        ? tr('日志已保存')
+                        : tr('已保存到 {0}', [log.savedPath!]),
                   _ =>
                     Platform.isIOS
-                        ? tr('记录操作和同步过程，结束后自动保存到“文件”中的 MyWRT/Downloads。')
+                        ? tr('结束采集后，在“文件”中选择日志保存位置。')
                         : tr('记录操作和同步过程，结束后自动保存到下载文件夹。'),
                 },
                 style: ui.AppTextStyle.footnote

@@ -6,6 +6,7 @@ import 'package:prism_ui/icons/icons.dart' as ui;
 import 'package:prism_ui/prism_ui.dart' as ui;
 
 import 'diagnostic_capture.dart';
+import '../data/app_download.dart';
 import '../data/format_utils.dart';
 import '../data/models.dart';
 import '../data/router_store.dart';
@@ -176,10 +177,7 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
               _SettingsNavRow(
                 glyph: AppIcons.globe,
                 title: tr("关于"),
-                subtitle: store.supportsAppUpdates
-                    ? tr("检查更新 · {0}", [store.appVersionLabel])
-                    : store.appVersionLabel,
-                trailingText: store.hasAppUpdate ? tr("有新版本") : '',
+                subtitle: store.appVersionLabel,
                 onTap: () => Navigator.of(context).push(
                   ui.CardPageRoute<void>(
                     builder: (_) => AboutPage(store: store),
@@ -190,6 +188,7 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
           ),
         ),
 
+        if (store.supportsAppUpdates) AppUpdateCard(store: store),
         DiagnosticCapture(store: store),
 
         DashboardCard(
@@ -365,12 +364,8 @@ class AppearanceSettingsPage extends StatelessWidget {
   }
 }
 
-/// Dedicated About page (`应用设置 -> 关于`):
-/// Hero icon/name/version/description -> Project/Issues/Developer links ->
-/// Third-party libraries & copyright notice.
-class AboutPage extends StatelessWidget {
-  const AboutPage({super.key, required this.store});
-
+class AppUpdateCard extends StatelessWidget {
+  const AppUpdateCard({super.key, required this.store});
   final RouterStore store;
 
   Future<void> _manualCheckUpdate(BuildContext context) async {
@@ -385,7 +380,8 @@ class AboutPage extends StatelessWidget {
     );
   }
 
-  Widget _buildUpdateCard(BuildContext context) {
+  @override
+  Widget build(BuildContext context) {
     final cs = context.colorScheme;
     final latest = store.latestAppRelease;
     final updateStatusText = store.checkingAppUpdate
@@ -556,43 +552,7 @@ class AboutPage extends StatelessWidget {
                           .of(context)
                           .copyWith(color: cs.onSurfaceVariant),
                     ),
-                  Row(
-                    spacing: 8,
-                    children: [
-                      if (!store.isIOSAppUpdate ||
-                          store.latestAppReleaseHasIOSPackage)
-                        Expanded(
-                          child: ui.FilledButton(
-                            onPressed: () => unawaited(
-                              _openExternalLink(
-                                context,
-                                store,
-                                store.isIOSAppUpdate
-                                    ? latest.ipaDownloadUrl!
-                                    : (latest.apkDownloadUrl ?? latest.htmlUrl),
-                                label: tr("安装包下载链接"),
-                              ),
-                            ),
-                            child: Text(
-                              store.isIOSAppUpdate
-                                  ? tr("下载 IPA")
-                                  : tr("前往下载"),
-                            ),
-                          ),
-                        ),
-                      ui.TonalButton(
-                        label: tr("发布页"),
-                        onPressed: () => unawaited(
-                          _openExternalLink(
-                            context,
-                            store,
-                            latest.htmlUrl,
-                            label: tr("发布页链接"),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+                  UpdateBanner(store: store),
                 ],
               ),
             ),
@@ -600,6 +560,153 @@ class AboutPage extends StatelessWidget {
       ),
     );
   }
+}
+
+class UpdateBanner extends StatelessWidget {
+  const UpdateBanner({
+    super.key,
+    required this.store,
+    this.maofan = false,
+    this.home = false,
+  });
+  final RouterStore store;
+  final bool maofan;
+  final bool home;
+
+  @override
+  Widget build(BuildContext context) {
+    final download = store.appDownload;
+    return ListenableBuilder(
+      listenable: maofan ? store.snapshotRevision : download,
+      builder: (context, _) {
+        final version = maofan
+            ? store.maofanLatestRelease?.version
+            : store.latestAppRelease?.version;
+        final stage = maofan ? DownloadStage.idle : download.stage;
+        if (version == null ||
+            (home &&
+                !maofan &&
+                !store.autoCheckAppUpdate &&
+                stage == DownloadStage.idle)) {
+          return const SizedBox.shrink();
+        }
+        final loading = stage == DownloadStage.downloading;
+        final status = maofan ? store.maofanUpgradeProgress : null;
+        final progress = maofan
+            ? (status?.percent ?? 0).clamp(0, 100) / 100
+            : download.progress;
+        final active = loading || status?.isRunning == true;
+        final title = maofan ? 'MaoFan' : 'MyWRT';
+        final label = maofan
+            ? tr("查看更新")
+            : switch (stage) {
+                DownloadStage.downloading => tr("取消"),
+                DownloadStage.ready =>
+                  store.isIOSAppUpdate ? tr("保存 IPA") : tr("安装"),
+                DownloadStage.opening => tr("处理中…"),
+                DownloadStage.failed => tr("重试"),
+                DownloadStage.idle =>
+                  store.isIOSAppUpdate ? tr("下载 IPA") : tr("下载"),
+              };
+        Future<void> act() async {
+          if (maofan) {
+            await Navigator.of(context).push(
+              ui.CardPageRoute<void>(
+                builder: (_) =>
+                    MaofanSettingsPage(store: store, updatesOnly: true),
+              ),
+            );
+          } else if (loading) {
+            download.cancel();
+          } else if (stage == DownloadStage.ready) {
+            final opened = await download.open(store.prefs);
+            if (context.mounted && !opened && !store.isIOSAppUpdate) {
+              showToast(context, tr("请允许安装此来源的应用，并确认安装包版本和签名后重试。"));
+            }
+          } else {
+            await download.download();
+          }
+        }
+
+        final cs = context.colorScheme;
+        return Padding(
+          padding: EdgeInsets.only(bottom: home ? 12 : 0),
+          child: DashboardBlock(
+            fill: cs.primaryContainer,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Column(
+              spacing: 8,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  spacing: 8,
+                  children: [
+                    ui.GlyphIcon(
+                      AppIcons.download,
+                      size: 18,
+                      color: cs.onPrimaryContainer,
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            tr("{0} v{1} 可更新", [title, version]),
+                            style: ui.AppTextStyle.subheadline
+                                .of(context, emphasized: true)
+                                .copyWith(color: cs.onPrimaryContainer),
+                          ),
+                          if (active)
+                            Text(
+                              [
+                                if (loading)
+                                  FormatUtils.formatBytes(download.received),
+                                if (progress != null)
+                                  '${(progress * 100).floor()}%',
+                                if (status != null) status.message,
+                              ].join(' · '),
+                              style: ui.AppTextStyle.caption1
+                                  .of(context)
+                                  .toTabular,
+                            )
+                          else if (!maofan && !download.available)
+                            Text(
+                              tr("暂无适用安装包"),
+                              style: ui.AppTextStyle.caption1.of(context),
+                            )
+                          else if (stage == DownloadStage.failed)
+                            Text(
+                              tr("下载或校验失败"),
+                              style: ui.AppTextStyle.caption1.of(context),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (maofan || download.available)
+                      ui.TonalButton(
+                        label: label,
+                        size: ui.TonalButtonSize.compact,
+                        onPressed: stage == DownloadStage.opening ? null : act,
+                      ),
+                  ],
+                ),
+                if (active) ui.LinearProgressIndicator(value: progress),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Dedicated About page (`应用设置 -> 关于`):
+/// Hero icon/name/version/description -> Project/Issues/Developer links ->
+/// Third-party libraries & copyright notice.
+class AboutPage extends StatelessWidget {
+  const AboutPage({super.key, required this.store});
+
+  final RouterStore store;
 
   static const _thirdPartyLibraries =
       <({String name, String license, String desc, String url})>[
@@ -683,7 +790,7 @@ class AboutPage extends StatelessWidget {
                     ),
                     const SizedBox(height: 14),
                     Text(
-                      tr("全原生 OpenWrt / ImmortalWrt 移动端路由管家。基于 Flutter 与开源 prism_ui 液态玻璃组件库构建，通过 uBus 与原生 SSH 直连路由器，提供状态监控、终端管控、网络配置、系统运维与 OpenClash 完整管理体验。"),
+                      tr("管理 OpenWrt 路由器\n查看流量、管理设备与插件"),
                       textAlign: TextAlign.center,
                       style: ui.AppTextStyle.footnote
                           .of(context)
@@ -693,11 +800,6 @@ class AboutPage extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 12),
-
-              if (store.supportsAppUpdates) ...[
-                _buildUpdateCard(context),
-                const SizedBox(height: 12),
-              ],
 
               // 2. 项目主页、反馈（Issues）、开发者主页
               DashboardCard(
@@ -1434,7 +1536,12 @@ class _SyslogPageState extends State<SyslogPage> {
 
 /// Full-size secondary screen for MaoFan collector configuration (`配置 -> MaoFan 面板配置`).
 class MaofanSettingsPage extends StatefulWidget {
-  const MaofanSettingsPage({super.key, required this.store});
+  const MaofanSettingsPage({
+    super.key,
+    required this.store,
+    this.updatesOnly = false,
+  });
+  final bool updatesOnly;
 
   final RouterStore store;
 
@@ -1463,8 +1570,7 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
   bool _backupBusy = false;
   String? _updateCheckMsg;
   MaofanUpgradeStatus? _upgradeStatus;
-  Timer? _upgradePollTimer;
-  int _pollTransientErrors = 0;
+  late final int _session;
 
   @override
   void initState() {
@@ -1476,13 +1582,49 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
     _tempLayout = s.tempLayout;
     _wallpaperMode = s.wallpaperMode;
     _updateCheck = s.updateCheck;
+    _session = widget.store.sessionGen;
+    _upgradeStatus = widget.store.maofanUpgradeProgress;
+    widget.store.snapshotRevision.addListener(_syncUpdate);
     unawaited(_probeInitialUpgradeState());
+  }
+
+  void _syncUpdate() {
+    if (!mounted) return;
+    if (widget.store.sessionGen != _session) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop();
+        }
+      });
+      return;
+    }
+    final previous = _upgradeStatus;
+    final next = widget.store.maofanUpgradeProgress;
+    setState(() {
+      _upgradeStatus = next;
+      if (next?.unsupported == true) _upgradeUnsupported = true;
+    });
+    if (previous?.isRunning != true || next == null) return;
+    if (next.isDone) {
+      showToast(
+        context,
+        next.version.isEmpty
+            ? tr("MaoFan 在线升级已完成")
+            : tr("MaoFan 已成功升级至 v{0}", [next.version]),
+        level: ui.BannerLevel.success,
+      );
+    } else if (next.isError) {
+      showToast(
+        context,
+        next.message.isEmpty ? tr("MaoFan 在线升级失败") : next.message,
+        level: ui.BannerLevel.error,
+      );
+    }
   }
 
   @override
   void dispose() {
-    _upgradePollTimer?.cancel();
-    _upgradePollTimer = null;
+    widget.store.snapshotRevision.removeListener(_syncUpdate);
     _wanCtrl.dispose();
     _brandCtrl.dispose();
     super.dispose();
@@ -1490,38 +1632,39 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
 
   Future<void> _probeInitialUpgradeState() async {
     final targetGen = widget.store.sessionGen;
-    unawaited(() async {
-      final wq = await widget.store.fetchMaofanWifiQuery();
-      if (!mounted || widget.store.sessionGen != targetGen) return;
-      setState(() {
-        _wifiQuery = wq;
-        _initialWifiQuery = wq;
-      });
-    }());
-    try {
-      final st = await widget.store.fetchMaofanUpgradeStatus();
-      if (!mounted || widget.store.sessionGen != targetGen) return;
-      if (st.unsupported) {
-        setState(() => _upgradeUnsupported = true);
-      } else if (st.isRunning) {
-        // Match MaoFan v1.2.0 Web behavior: only auto-restore active in-flight
-        // upgrades so stale completed/errored states from earlier days don't linger.
+    if (!widget.updatesOnly) {
+      unawaited(() async {
+        final wq = await widget.store.fetchMaofanWifiQuery();
+        if (!mounted || widget.store.sessionGen != targetGen) return;
         setState(() {
-          _upgradeStatus = st;
-          _upgradeUnsupported = false;
+          _wifiQuery = wq;
+          _initialWifiQuery = wq;
         });
-        _scheduleUpgradePoll(const Duration(milliseconds: 1000));
-      }
-    } catch (_) {}
+      }());
+    }
+    if (_upgradeStatus?.isRunning != true) {
+      try {
+        final st = await widget.store.fetchMaofanUpgradeStatus();
+        if (!mounted || widget.store.sessionGen != targetGen) return;
+        if (st.unsupported) {
+          setState(() => _upgradeUnsupported = true);
+        } else if (st.isRunning && _upgradeStatus?.isRunning != true) {
+          widget.store.trackMaofanUpgrade(st);
+        }
+      } catch (_) {}
+    }
     if (!mounted || widget.store.sessionGen != targetGen) return;
-    if (!widget.store.client.isMocked &&
+    if (widget.store.autoCheckMaofan &&
+        !widget.store.checkingMaofanUpdate &&
+        (!widget.store.client.isMocked ||
+            widget.store.activeDemoBackend != null) &&
         widget.store.maofanLatestRelease == null) {
       unawaited(_checkUpdate(silent: true));
     }
   }
 
   Future<void> _checkUpdate({bool silent = false}) async {
-    if (_checkingUpdate) return;
+    if (_checkingUpdate || widget.store.checkingMaofanUpdate) return;
     final targetGen = widget.store.sessionGen;
     setState(() {
       _checkingUpdate = true;
@@ -1544,106 +1687,34 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
     }
   }
 
-  void _scheduleUpgradePoll(Duration delay) {
-    _upgradePollTimer?.cancel();
-    if (!mounted) return;
-    final targetGen = widget.store.sessionGen;
-    _upgradePollTimer = Timer(delay, () {
-      if (!mounted || widget.store.sessionGen != targetGen) return;
-      unawaited(_pollUpgradeStatus(targetGen));
-    });
-  }
-
-  Future<void> _pollUpgradeStatus(int targetGen) async {
-    try {
-      final st = await widget.store.fetchMaofanUpgradeStatus();
-      if (!mounted || widget.store.sessionGen != targetGen) return;
-      _pollTransientErrors = 0;
-      setState(() {
-        _upgradeStatus = st;
-        if (st.unsupported) _upgradeUnsupported = true;
-      });
-      if (st.isRunning) {
-        _scheduleUpgradePoll(const Duration(milliseconds: 1000));
-        return;
-      }
-      _upgradePollTimer?.cancel();
-      _upgradePollTimer = null;
-      if (st.isDone) {
-        unawaited(widget.store.refreshSnapshot(includeHistory: false));
-        if (st.version.isNotEmpty) {
-          widget.store.maofanInstalledVersion = st.version;
-        }
-        showToast(
-          context,
-          st.version.isNotEmpty
-              ? tr("MaoFan 已成功升级至 v{0}", [st.version])
-              : tr("MaoFan 在线升级已完成"),
-          level: ui.BannerLevel.success,
-        );
-      } else if (st.isError) {
-        showToast(
-          context,
-          st.message.isNotEmpty ? st.message : tr("MaoFan 在线升级失败"),
-          level: ui.BannerLevel.error,
-        );
-      }
-    } catch (_) {
-      if (!mounted || widget.store.sessionGen != targetGen) return;
-      _pollTransientErrors++;
-      if (_pollTransientErrors <= 8) {
-        setState(() {
-          final prev = _upgradeStatus;
-          _upgradeStatus = MaofanUpgradeStatus(
-            ok: true,
-            state: 'running',
-            step: prev?.step ?? 4,
-            total: prev?.total ?? 5,
-            percent: prev?.percent ?? 85,
-            version: prev?.version ?? '',
-            message: tr("路由器正在重载 rpcd 服务，等待恢复连接（{0}/8）…", [_pollTransientErrors]),
-            log: prev?.log ?? '',
-          );
-        });
-        _scheduleUpgradePoll(const Duration(milliseconds: 1500));
-      } else {
-        setState(() {
-          final prev = _upgradeStatus;
-          _upgradeStatus = MaofanUpgradeStatus(
-            ok: false,
-            state: 'error',
-            step: prev?.step ?? 0,
-            total: prev?.total ?? 5,
-            percent: prev?.percent ?? 0,
-            version: prev?.version ?? '',
-            message: tr("轮询升级状态超时，请刷新确认路由器状态"),
-            log: prev?.log ?? '',
-          );
-        });
-      }
-    }
-  }
-
   Future<void> _startOnlineUpgrade() async {
+    if (_session != widget.store.sessionGen) return;
     dismissKeyboardFocus();
     final release = widget.store.maofanLatestRelease;
     final installed = widget.store.maofanInstalledVersion;
-    final targetVer = release == null ? '' :
-        installed.isNotEmpty && RouterStore.compareSemver(release.version, installed) < 0
-            ? installed : release.version;
+    final targetVer = release == null
+        ? ''
+        : installed.isNotEmpty &&
+              RouterStore.compareSemver(release.version, installed) < 0
+        ? installed
+        : release.version;
     final targetGen = widget.store.sessionGen;
     final ok = await showConfirmDialog(
       context,
       title: tr("在线升级 MaoFan"),
       message: targetVer.isNotEmpty
-          ? tr("即将在线升级路由器上的 MaoFan 至 v{0}（{1}）。\n升级末尾将自动重启 maofan-collector 并重载 rpcd 服务，耗时约 15–40 秒。", [targetVer, _useMirror ? tr("使用国内加速镜像") : tr("直连 GitHub")])
-          : tr("即将在线升级路由器上的 MaoFan 插件（{0}）。\n升级末尾将自动重载服务，期间连接可能短暂中断。", [_useMirror ? tr("使用国内加速镜像") : tr("直连 GitHub")]),
+          ? tr(
+              "即将在线升级路由器上的 MaoFan 至 v{0}（{1}）。\n升级末尾将自动重启 maofan-collector 并重载 rpcd 服务，耗时约 15–40 秒。",
+              [targetVer, _useMirror ? tr("使用国内加速镜像") : tr("直连 GitHub")],
+            )
+          : tr("即将在线升级路由器上的 MaoFan 插件（{0}）。\n升级末尾将自动重载服务，期间连接可能短暂中断。", [
+              _useMirror ? tr("使用国内加速镜像") : tr("直连 GitHub"),
+            ]),
       confirmLabel: tr("开始升级"),
     );
     if (!ok || !mounted || widget.store.sessionGen != targetGen) return;
     setState(() {
       _startingUpgrade = true;
-      _pollTransientErrors = 0;
     });
     try {
       final res = await widget.store.startMaofanUpgrade(
@@ -1667,7 +1738,9 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
       setState(() {
         _startingUpgrade = false;
         _showUpgradeLog = true;
-        _upgradeStatus = MaofanUpgradeStatus(
+      });
+      widget.store.trackMaofanUpgrade(
+        MaofanUpgradeStatus(
           ok: true,
           state: 'running',
           step: 1,
@@ -1675,9 +1748,8 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
           percent: 10,
           version: targetVer,
           message: res.message,
-        );
-      });
-      _scheduleUpgradePoll(const Duration(milliseconds: 900));
+        ),
+      );
     } catch (e) {
       if (mounted) {
         setState(() => _startingUpgrade = false);
@@ -1687,6 +1759,7 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
   }
 
   Future<void> _runSshFallbackUpgrade() async {
+    if (_session != widget.store.sessionGen) return;
     dismissKeyboardFocus();
     final targetGen = widget.store.sessionGen;
     final ok = await showConfirmDialog(
@@ -1891,6 +1964,7 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
         RouterStore.compareSemver(release.version, installedVer) > 0;
     final upg = _upgradeStatus;
     final isUpgrading = _startingUpgrade || (upg?.isRunning ?? false);
+    final checking = _checkingUpdate || widget.store.checkingMaofanUpdate;
     final bottomPad = MediaQuery.paddingOf(context).bottom;
     final topPad = MediaQuery.paddingOf(context).top + ui.pageToolbarHeight + 8;
 
@@ -1899,122 +1973,135 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
       topBackdrop: const TopThemeGradient(),
       bar: RouterScaffoldBar(
         showBack: true,
-        title: Text(tr("MaoFan 面板配置")),
-        accentAction: GlassCircleButton(
-          tooltip: tr("保存"),
-          isSelected: true,
-          onPressed: _saving ? null : _save,
-          icon: const ui.GlyphIcon(ui.Glyphs.check, size: 19),
-        ),
+        title: Text(widget.updatesOnly ? tr("MaoFan 在线更新") : tr("MaoFan 面板配置")),
+        accentAction: widget.updatesOnly
+            ? null
+            : GlassCircleButton(
+                tooltip: tr("保存"),
+                isSelected: true,
+                onPressed: _saving ? null : _save,
+                icon: const ui.GlyphIcon(ui.Glyphs.check, size: 19),
+              ),
       ),
       body: ui.FilledInputTheme(
         borderRadius: ui.AppRadius.all(14),
         child: ListView(
           padding: EdgeInsets.fromLTRB(16, topPad + 4, 16, bottomPad + 28),
           children: [
-            SheetFieldLabel(tr("监控 WAN 接口")),
-            ui.TextField(controller: _wanCtrl),
-            if (s.interfaces.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  ui.Chip(
-                    label: 'auto',
-                    selected: _wanCtrl.text.trim() == 'auto',
-                    onPressed: () => setState(() => _wanCtrl.text = 'auto'),
-                  ),
-                  for (final iface in s.interfaces)
+            if (!widget.updatesOnly) ...[
+              SheetFieldLabel(tr("监控 WAN 接口")),
+              ui.TextField(controller: _wanCtrl),
+              if (s.interfaces.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
                     ui.Chip(
-                      label: iface.name,
-                      selected: _wanCtrl.text
-                          .split(',')
-                          .map((e) => e.trim())
-                          .contains(iface.name),
-                      onPressed: () =>
-                          setState(() => _wanCtrl.text = iface.name),
+                      label: 'auto',
+                      selected: _wanCtrl.text.trim() == 'auto',
+                      onPressed: () => setState(() => _wanCtrl.text = 'auto'),
                     ),
-                ],
-              ),
-            ],
-            const SizedBox(height: 14),
-            SheetFieldLabel(tr("自定义标题")),
-            ui.TextField(
-              controller: _brandCtrl,
-              decoration: ui.InputDecoration(hintText: tr("默认")),
-            ),
-            const SizedBox(height: 14),
-            SheetFieldLabel(tr("Web 导航布局")),
-            ui.SegmentedControl<String>(
-              value: _navLayout,
-              segments: [('side', tr("侧边栏")), ('top', tr("顶部栏"))],
-              onChanged: (v) => setState(() => _navLayout = v),
-            ),
-            const SizedBox(height: 14),
-            SheetFieldLabel(tr("温度布局")),
-            ui.SegmentedControl<String>(
-              value: _tempLayout,
-              segments: [('grid', tr("网格")), ('stack', tr("堆叠"))],
-              onChanged: (v) => setState(() => _tempLayout = v),
-            ),
-            const SizedBox(height: 14),
-            SheetFieldLabel(tr("Web 登录壁纸")),
-            ui.SegmentedControl<String>(
-              value: const {'bing', 'local', 'gradient'}.contains(_wallpaperMode)
-                  ? _wallpaperMode
-                  : 'bing',
-              segments: [
-                ('bing', tr("必应 4K")),
-                ('local', tr("本地目录")),
-                ('gradient', tr("纯渐变")),
-              ],
-              onChanged: (v) => setState(() => _wallpaperMode = v),
-            ),
-            const SizedBox(height: 14),
-            SheetFieldLabel(tr("无线状态查询方式 (Wi-Fi 7 兼容)")),
-            ui.SegmentedControl<String>(
-              value: _wifiQuery,
-              segments: [
-                ('auto', tr("自动识别")),
-                ('ubus', 'uBus'),
-                ('cli', 'iwinfo CLI'),
-              ],
-              onChanged: (v) => setState(() => _wifiQuery = v),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(top: 6, left: 4, right: 4),
-              child: Text(
-                tr("高通 Wi-Fi 7 MLO 机型建议使用自动识别或 CLI，可避免 rpcd 异常掉线"),
-                style: ui.AppTextStyle.caption2
-                    .of(context)
-                    .copyWith(color: cs.onSurfaceVariant),
-              ),
-            ),
-            const SizedBox(height: 14),
-            SheetSectionCard(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          tr("自动检查更新"),
-                          style: ui.AppTextStyle.subheadline.of(context),
-                        ),
+                    for (final iface in s.interfaces)
+                      ui.Chip(
+                        label: iface.name,
+                        selected: _wanCtrl.text
+                            .split(',')
+                            .map((e) => e.trim())
+                            .contains(iface.name),
+                        onPressed: () =>
+                            setState(() => _wanCtrl.text = iface.name),
                       ),
-                      ui.Switch(
-                        value: _updateCheck,
-                        onChanged: (v) => setState(() => _updateCheck = v),
-                      ),
-                    ],
-                  ),
+                  ],
                 ),
               ],
-            ),
-            const SizedBox(height: 14),
-
+              const SizedBox(height: 14),
+              SheetFieldLabel(tr("自定义标题")),
+              ui.TextField(
+                controller: _brandCtrl,
+                decoration: ui.InputDecoration(hintText: tr("默认")),
+              ),
+              const SizedBox(height: 14),
+              SheetFieldLabel(tr("Web 导航布局")),
+              ui.SegmentedControl<String>(
+                value: _navLayout,
+                segments: [('side', tr("侧边栏")), ('top', tr("顶部栏"))],
+                onChanged: (v) => setState(() => _navLayout = v),
+              ),
+              const SizedBox(height: 14),
+              SheetFieldLabel(tr("温度布局")),
+              ui.SegmentedControl<String>(
+                value: _tempLayout,
+                segments: [('grid', tr("网格")), ('stack', tr("堆叠"))],
+                onChanged: (v) => setState(() => _tempLayout = v),
+              ),
+              const SizedBox(height: 14),
+              SheetFieldLabel(tr("Web 登录壁纸")),
+              ui.SegmentedControl<String>(
+                value:
+                    const {'bing', 'local', 'gradient'}.contains(_wallpaperMode)
+                    ? _wallpaperMode
+                    : 'bing',
+                segments: [
+                  ('bing', tr("必应 4K")),
+                  ('local', tr("本地目录")),
+                  ('gradient', tr("纯渐变")),
+                ],
+                onChanged: (v) => setState(() => _wallpaperMode = v),
+              ),
+              const SizedBox(height: 14),
+              SheetFieldLabel(tr("无线状态查询方式 (Wi-Fi 7 兼容)")),
+              ui.SegmentedControl<String>(
+                value: _wifiQuery,
+                segments: [
+                  ('auto', tr("自动识别")),
+                  ('ubus', 'uBus'),
+                  ('cli', 'iwinfo CLI'),
+                ],
+                onChanged: (v) => setState(() => _wifiQuery = v),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(top: 6, left: 4, right: 4),
+                child: Text(
+                  tr("高通 Wi-Fi 7 MLO 机型建议使用自动识别或 CLI，可避免 rpcd 异常掉线"),
+                  style: ui.AppTextStyle.caption2
+                      .of(context)
+                      .copyWith(color: cs.onSurfaceVariant),
+                ),
+              ),
+              const SizedBox(height: 14),
+              SheetSectionCard(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            tr("自动检查更新"),
+                            style: ui.AppTextStyle.subheadline.of(context),
+                          ),
+                        ),
+                        ui.Switch(
+                          value: _updateCheck,
+                          onChanged: (v) => setState(() => _updateCheck = v),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+            ] else
+              Row(
+                children: [
+                  Expanded(child: Text(tr("自动检查更新"))),
+                  ui.Switch(
+                    value: widget.store.autoCheckMaofan,
+                    onChanged: widget.store.setAutoCheckMaofan,
+                  ),
+                ],
+              ),
             // ---- MaoFan 1.2.0 Online Update Section ----
             SheetSectionCard(
               title: tr("MaoFan 在线更新"),
@@ -2051,10 +2138,10 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
                       ),
                     ),
                     ui.TonalButton(
-                      label: _checkingUpdate ? tr("检查中…") : tr("检查更新"),
+                      label: checking ? tr("检查中…") : tr("检查更新"),
                       glyph: AppIcons.refresh,
                       size: ui.TonalButtonSize.compact,
-                      onPressed: (_checkingUpdate || isUpgrading)
+                      onPressed: (checking || isUpgrading)
                           ? null
                           : () => _checkUpdate(),
                     ),
@@ -2295,48 +2382,52 @@ class _MaofanSettingsPageState extends State<MaofanSettingsPage> {
             ),
             const SizedBox(height: 14),
 
-            // ---- MaoFan 1.3.0 Config Backup & Restore ----
-            SheetSectionCard(
-              title: tr("配置备份与恢复 (v1.3.0+)"),
-              children: [
-                const SizedBox(height: 4),
-                Text(
-                  tr("导出或恢复 MaoFan 面板设置以及全部自定义设备名称、图标与接入方式（JSON 格式，便于刷机或换机迁移）。"),
-                  style: ui.AppTextStyle.caption1
-                      .of(context)
-                      .copyWith(color: cs.onSurfaceVariant),
-                ),
-                const SizedBox(height: 12),
-                BentoTwoColumn(
-                  left: ui.TonalButton(
-                    label: _backupBusy ? tr("处理中…") : tr("导出备份"),
-                    glyph: AppIcons.download,
-                    size: ui.TonalButtonSize.section,
-                    onPressed: _backupBusy
-                        ? null
-                        : () => unawaited(_exportMaofanBackup()),
+            if (!widget.updatesOnly) ...[
+              // ---- MaoFan 1.3.0 Config Backup & Restore ----
+              SheetSectionCard(
+                title: tr("配置备份与恢复 (v1.3.0+)"),
+                children: [
+                  const SizedBox(height: 4),
+                  Text(
+                    tr(
+                      "导出或恢复 MaoFan 面板设置以及全部自定义设备名称、图标与接入方式（JSON 格式，便于刷机或换机迁移）。",
+                    ),
+                    style: ui.AppTextStyle.caption1
+                        .of(context)
+                        .copyWith(color: cs.onSurfaceVariant),
                   ),
-                  right: ui.TonalButton(
-                    label: _backupBusy ? tr("处理中…") : tr("恢复备份"),
-                    glyph: AppIcons.backupCloud,
-                    size: ui.TonalButtonSize.section,
-                    onPressed: _backupBusy
-                        ? null
-                        : () => unawaited(_importMaofanBackup()),
+                  const SizedBox(height: 12),
+                  BentoTwoColumn(
+                    left: ui.TonalButton(
+                      label: _backupBusy ? tr("处理中…") : tr("导出备份"),
+                      glyph: AppIcons.download,
+                      size: ui.TonalButtonSize.section,
+                      onPressed: _backupBusy
+                          ? null
+                          : () => unawaited(_exportMaofanBackup()),
+                    ),
+                    right: ui.TonalButton(
+                      label: _backupBusy ? tr("处理中…") : tr("恢复备份"),
+                      glyph: AppIcons.backupCloud,
+                      size: ui.TonalButtonSize.section,
+                      onPressed: _backupBusy
+                          ? null
+                          : () => unawaited(_importMaofanBackup()),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 6),
-              ],
-            ),
-
-            const SizedBox(height: 16),
-            SizedBox(
-              height: 48,
-              child: ui.FilledButton(
-                onPressed: _saving ? null : _save,
-                child: Text(_saving ? tr("保存中…") : tr("保存")),
+                  const SizedBox(height: 6),
+                ],
               ),
-            ),
+
+              const SizedBox(height: 16),
+              SizedBox(
+                height: 48,
+                child: ui.FilledButton(
+                  onPressed: _saving ? null : _save,
+                  child: Text(_saving ? tr("保存中…") : tr("保存")),
+                ),
+              ),
+            ],
           ],
         ),
       ),
